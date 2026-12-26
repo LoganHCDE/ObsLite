@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 /// The same area average as `crate::capture::downscale`, to the byte: each output pixel is the
@@ -50,7 +50,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 /// `HLSL` compiled (`vs` as vs_4_0, `ps` as ps_4_0) by the compiler that comes with Windows,
 /// d3dcompiler_47.dll; a test checks that it still gives these bytes. Built in instead of compiled
 /// when needed: loading the compiler left about 5 MB of memory behind.
-pub(super) const VS: &[u8] = &[
+const VS: &[u8] = &[
     68, 88, 66, 67, 53, 98, 221, 212, 186, 157, 245, 96, 19, 95, 165, 87, 229, 177, 102, 204,
     1, 0, 0, 0, 100, 2, 0, 0, 5, 0, 0, 0, 52, 0, 0, 0, 128, 0, 0, 0,
     180, 0, 0, 0, 232, 0, 0, 0, 232, 1, 0, 0, 82, 68, 69, 70, 68, 0, 0, 0,
@@ -181,17 +181,22 @@ struct Sized {
     view: ID3D11RenderTargetView,
 }
 
+pub(super) fn create_shaders(device: &ID3D11Device, pixel: &[u8]) -> windows::core::Result<(Option<ID3D11VertexShader>, Option<ID3D11PixelShader>)> {
+    if unsafe { device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_10_0.0 {
+        return Err(windows::core::Error::empty());
+    }
+    let (mut vs, mut ps) = (None, None);
+    unsafe {
+        device.CreateVertexShader(VS, None, Some(&mut vs))?;
+        device.CreatePixelShader(pixel, None, Some(&mut ps))?;
+    }
+    Ok((vs, ps))
+}
+
 impl Shrinker {
     /// `None` where it cannot work: a device below Direct3D 10.
     pub fn new(device: &ID3D11Device) -> Option<Self> {
-        if unsafe { device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_10_0.0 {
-            return None;
-        }
-        let (mut vs, mut ps) = (None, None);
-        unsafe {
-            device.CreateVertexShader(VS, None, Some(&mut vs)).ok()?;
-            device.CreatePixelShader(PS, None, Some(&mut ps)).ok()?;
-        }
+        let (vs, ps) = create_shaders(device, PS).ok()?;
         Some(Self { device: device.clone(), vs: vs?, ps: ps?, sized: None })
     }
 
@@ -208,7 +213,7 @@ impl Shrinker {
         let sizes = [desc.Width, desc.Height, width, height];
         if self.sized.as_ref().is_none_or(|(s, _)| s.sizes != sizes) {
             self.sized = None;
-            self.sized = Some((self.make_sized(sizes)?, self.make_staging((width, height))?));
+            self.sized = Some((self.make_sized(sizes)?, make_staging(&self.device, (width, height), DXGI_FORMAT_R8G8B8A8_UNORM)?));
         }
         let (s, staging) = self.sized.as_ref().expect("made above");
         let mut source = None;
@@ -261,7 +266,10 @@ impl Shrinker {
         let d = &self.device;
         let (mut constants, mut target, mut view) = (None, None, None);
         let buffer = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
-        let desc = D3D11_TEXTURE2D_DESC { BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, ..small((sizes[2], sizes[3])) };
+        let desc = D3D11_TEXTURE2D_DESC {
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..texture_desc((sizes[2], sizes[3]), DXGI_FORMAT_R8G8B8A8_UNORM)
+        };
         unsafe {
             d.CreateBuffer(&buffer, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: sizes.as_ptr().cast(), ..Default::default() }), Some(&mut constants))?;
             d.CreateTexture2D(&desc, None, Some(&mut target))?;
@@ -270,31 +278,47 @@ impl Shrinker {
         }
         Ok(Sized { sizes, constants: made(constants)?, target: made(target)?, view: made(view)? })
     }
-
-    /// The CPU-readable copy of an output picture.
-    fn make_staging(&self, size: (u32, u32)) -> windows::core::Result<ID3D11Texture2D> {
-        let desc = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..small(size) };
-        let mut staging = None;
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-        made(staging)
-    }
 }
 
-fn made<T>(o: Option<T>) -> windows::core::Result<T> {
+/// The CPU-readable copy of an output picture.
+pub(super) fn make_staging(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> windows::core::Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..texture_desc(size, format)
+    };
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    made(staging)
+}
+
+pub(super) fn same_size_and_format(texture: &ID3D11Texture2D, desc: &D3D11_TEXTURE2D_DESC) -> bool {
+    let mut have = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut have) };
+    (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
+}
+
+pub(super) fn made<T>(o: Option<T>) -> windows::core::Result<T> {
     o.ok_or_else(windows::core::Error::empty)
 }
 
-/// An output picture, not yet bound to anything.
-fn small((width, height): (u32, u32)) -> D3D11_TEXTURE2D_DESC {
+pub(super) fn texture_desc((width, height): (u32, u32), format: DXGI_FORMAT) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         ..Default::default()
+    }
+}
+
+pub(super) fn canvas_desc(size: (u32, u32)) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..texture_desc(size, DXGI_FORMAT_B8G8R8A8_UNORM)
     }
 }
 
@@ -385,14 +409,7 @@ pub struct Converter {
 impl Converter {
     /// `None` where it cannot work: a device below Direct3D 10.
     pub fn new(device: &ID3D11Device) -> Option<Self> {
-        if unsafe { device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_10_0.0 {
-            return None;
-        }
-        let (mut vs, mut ps) = (None, None);
-        unsafe {
-            device.CreateVertexShader(VS, None, Some(&mut vs)).ok()?;
-            device.CreatePixelShader(CONVERT_PS, None, Some(&mut ps)).ok()?;
-        }
+        let (vs, ps) = create_shaders(device, CONVERT_PS).ok()?;
         Some(Self { vs: vs?, ps: ps?, readable: None })
     }
 
@@ -403,12 +420,7 @@ impl Converter {
         unsafe { from.GetDesc(&mut desc) };
         let mut readable = from.clone();
         if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
-            let same = self.readable.as_ref().is_some_and(|r| {
-                let mut have = D3D11_TEXTURE2D_DESC::default();
-                unsafe { r.GetDesc(&mut have) };
-                (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
-            });
-            if !same {
+            if self.readable.as_ref().is_none_or(|r| !same_size_and_format(r, &desc)) {
                 self.readable = None;
                 let copy = D3D11_TEXTURE2D_DESC { MipLevels: 1, ArraySize: 1, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: 0, MiscFlags: 0, ..desc };
                 let mut texture = None;
@@ -442,7 +454,7 @@ impl Converter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::ffi::c_void;
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -453,10 +465,8 @@ mod tests {
 
     #[test]
     fn the_built_in_shaders_are_the_source_compiled() {
-        let library = unsafe { LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap() };
-        let compiled = unsafe { compile(library) };
-        let _ = unsafe { FreeLibrary(library) };
-        let (vs, ps, convert) = compiled.expect("the shaders compile");
+        let shaders = [(HLSL, s!("vs"), s!("vs_4_0")), (HLSL, s!("ps"), s!("ps_4_0")), (CONVERT_HLSL, s!("ps"), s!("ps_4_0"))];
+        let [vs, ps, convert] = unsafe { compiled(shaders) };
         assert!(vs == VS && ps == PS, "VS and PS must be HLSL compiled again");
         assert!(convert == CONVERT_PS, "CONVERT_PS must be CONVERT_HLSL compiled again: {convert:?}");
     }
@@ -476,19 +486,32 @@ mod tests {
         *mut *mut c_void,
     ) -> HRESULT;
 
-    unsafe fn compile(library: HMODULE) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let function = unsafe { GetProcAddress(library, s!("D3DCompile"))? };
-        let d3d_compile: D3DCompile = unsafe { std::mem::transmute(function) };
-        let one = |source: &str, entry: PCSTR, target: PCSTR| -> Option<Vec<u8>> {
-            let mut code = std::ptr::null_mut();
-            unsafe {
-                d3d_compile(source.as_ptr().cast(), source.len(), PCSTR::null(), std::ptr::null(), std::ptr::null_mut(), entry, target, 0, 0, &mut code, std::ptr::null_mut()).ok().ok()?;
-                // Copied out and freed while the compiler, which made it, is still loaded.
-                let blob = ID3DBlob::from_raw(code);
-                Some(std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec())
+    pub(in crate::win) unsafe fn compiled<const N: usize>(shaders: [(&str, PCSTR, PCSTR); N]) -> [Vec<u8>; N] {
+        let library = unsafe { LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap() };
+        let compile = || {
+            let function = unsafe { GetProcAddress(library, s!("D3DCompile"))? };
+            let d3d_compile: D3DCompile = unsafe { std::mem::transmute(function) };
+            let mut bytes = [const { Vec::new() }; N];
+            for (out, (source, entry, target)) in bytes.iter_mut().zip(shaders) {
+                let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
+                unsafe {
+                    let result = d3d_compile(source.as_ptr().cast(), source.len(), PCSTR::null(), std::ptr::null(), std::ptr::null_mut(),
+                        entry, target, 0, 0, &mut code, &mut errors);
+                    if !errors.is_null() {
+                        let e = ID3DBlob::from_raw(errors);
+                        eprintln!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())));
+                    }
+                    result.ok().ok()?;
+                    // Copied out and freed while the compiler, which made it, is still loaded.
+                    let blob = ID3DBlob::from_raw(code);
+                    *out = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec();
+                }
             }
+            Some(bytes)
         };
-        Some((one(HLSL, s!("vs"), s!("vs_4_0"))?, one(HLSL, s!("ps"), s!("ps_4_0"))?, one(CONVERT_HLSL, s!("ps"), s!("ps_4_0"))?))
+        let compiled = compile();
+        let _ = unsafe { FreeLibrary(library) };
+        compiled.expect("the shaders compile")
     }
 
     /// The software device, and the graphics card where there is one (not on CI).
@@ -504,18 +527,7 @@ mod tests {
     }
 
     fn picture(device: &ID3D11Device, (w, h): (u32, u32), bgra: &[u8]) -> (ID3D11Texture2D, D3D11_TEXTURE2D_DESC) {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
+        let desc = D3D11_TEXTURE2D_DESC { BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..texture_desc((w, h), DXGI_FORMAT_B8G8R8A8_UNORM) };
         let data = D3D11_SUBRESOURCE_DATA { pSysMem: bgra.as_ptr().cast(), SysMemPitch: w * 4, SysMemSlicePitch: 0 };
         let mut texture = None;
         unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)).unwrap() };
@@ -553,18 +565,7 @@ mod tests {
             let mut converter = Converter::new(&device).expect("runs Direct3D 10 shaders");
             // A picture the shader can read, and one it cannot (copied first), each twice.
             for bind in [D3D11_BIND_SHADER_RESOURCE.0 as u32, 0, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0] {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: 3,
-                    Height: 1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: bind,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
+                let desc = D3D11_TEXTURE2D_DESC { BindFlags: bind, ..texture_desc((3, 1), DXGI_FORMAT_R16G16B16A16_FLOAT) };
                 let data = D3D11_SUBRESOURCE_DATA { pSysMem: rgba.as_ptr().cast(), SysMemPitch: 3 * 8, SysMemSlicePitch: 0 };
                 let (mut from, mut to, mut staging) = (None, None, None);
                 let out = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..desc };

@@ -458,14 +458,12 @@ mod tests {
 
     #[test]
     fn settings_are_named_as_in_the_english_interface() {
-        let _language = crate::i18n::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::i18n::set(crate::i18n::Language::English);
+        let _language = crate::i18n::TestLanguage::set(crate::i18n::Language::English);
         for q in Quality::ALL {
             assert_eq!(quality(q), q.label());
         }
         for r in Resolution::ALL {
             assert_eq!(resolution(r), r.label());
         }
-        crate::i18n::set(crate::i18n::Language::Spanish);
     }
 }

@@ -17,7 +17,7 @@ use crate::i18n::tr;
 pub const APP_ID: &str = "io.github._25Dark25.Tinycorder";
 
 /// Error for what the Linux version cannot do yet.
-fn not_yet() -> String {
+pub(crate) fn not_yet() -> String {
     tr!("todavía no disponible en Linux", "not available on Linux yet").to_owned()
 }
 

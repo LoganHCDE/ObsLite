@@ -4,8 +4,8 @@
 //! also be read directly (`x11`), for desktops without the portal.
 
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,11 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
-use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs, swap_red_blue};
+use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs, by_name, launch, swap_red_blue};
 use super::{gpu, portal, x11};
 use crate::camera::PixelRect;
-use crate::capture::{
-    AudioApp, PREVIEW_DEFAULT_WIDTH, PreviewFrame, RecordConfig, SessionOptions, Source, SourceId, bgra_to_rgba, downscale,
-};
+use crate::capture::{AudioApp, RecordConfig, SessionOptions, Source, SourceId, bgra_to_rgba, downscale};
 use crate::i18n::tr;
-use crate::media::Clock;
 
 type Size = (u32, u32);
 
@@ -61,52 +58,7 @@ pub fn forget_choice() {
 }
 
 /// State shared between the capture thread, the audio mixer and the UI (as on Windows).
-pub struct Shared {
-    pub preview: Mutex<Option<PreviewFrame>>,
-    /// Width in screen pixels the preview is drawn at; frames are scaled down to it, not further.
-    pub preview_width: AtomicUsize,
-    /// Set while the window is not shown (minimized, or covered where the system says so):
-    /// nothing would draw the preview, so no preview pictures are made.
-    pub preview_hidden: AtomicBool,
-    pub frames: AtomicU64,
-    /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
-    pub clock: Arc<Clock>,
-    /// Set once the encoder is running and the clock has started.
-    pub encoder_ready: Arc<AtomicBool>,
-    pub encoder: Mutex<Option<Encoder>>,
-    /// The recording file and replay buffer; they can be turned on before the encoder exists.
-    pub outputs: Arc<Mutex<Outputs>>,
-    /// Capture size and encoded size, known once the encoder exists.
-    pub sizes: Mutex<Option<(Size, Size)>>,
-    /// The size the recording was set up for, known once the encoder exists.
-    pub recorded_area: Mutex<Option<(u32, u32)>>,
-    /// The newest frame, for screenshots: PipeWire only sends frames when something changes.
-    last_frame: Mutex<Option<gst::Sample>>,
-    finished: AtomicBool,
-    error: Mutex<Option<String>>,
-    repaint: Option<eframe::egui::Context>,
-}
-
-impl Shared {
-    fn new(repaint: Option<eframe::egui::Context>) -> Self {
-        Self {
-            preview: Mutex::new(None),
-            preview_width: AtomicUsize::new(PREVIEW_DEFAULT_WIDTH),
-            preview_hidden: AtomicBool::new(false),
-            frames: AtomicU64::new(0),
-            clock: Arc::new(Clock::new()),
-            encoder_ready: Arc::new(AtomicBool::new(false)),
-            encoder: Mutex::new(None),
-            outputs: Arc::default(),
-            sizes: Mutex::new(None),
-            recorded_area: Mutex::new(None),
-            last_frame: Mutex::new(None),
-            finished: AtomicBool::new(false),
-            error: Mutex::new(None),
-            repaint,
-        }
-    }
-}
+pub type Shared = crate::capture::Shared<gst::Sample, Encoder, Outputs>;
 
 /// What the capture pipeline does with each frame.
 struct Handler {
@@ -158,7 +110,7 @@ impl Handler {
             let encoder = shared.encoder.lock().unwrap();
             let Some(enc) = encoder.as_ref() else { return Ok(()) };
             enc.push_gpu_frame(sample);
-            if let Some(to) = self.preview_due(size)
+            if let Some(to) = self.shared.preview_due(self.preview_interval, &mut self.next_preview, self.fps, size)
                 && let Some(scaler) = &mut self.scaler
                 && let Some(source) = enc.newest_source()
             {
@@ -181,14 +133,14 @@ impl Handler {
             }
         }
 
-        if let Some((pw, ph)) = self.preview_due(size) {
+        if let Some((pw, ph)) = self.shared.preview_due(self.preview_interval, &mut self.next_preview, self.fps, size) {
             let (w, h) = (size.0 as usize, size.1 as usize);
             let mut rgba = downscale(frame.data, (w, h), frame.stride, (pw as usize, ph as usize));
             // `downscale` takes blue first; swapping the small result is cheaper than the frame.
             if red_first(sample) {
                 swap_red_blue(&mut rgba);
             }
-            show_preview(&shared, (pw, ph), rgba);
+            shared.show_preview((pw, ph), rgba);
         }
         Ok(())
     }
@@ -240,18 +192,6 @@ impl Handler {
         Ok(encoder)
     }
 
-    /// The size to make a preview picture of a `size` frame at, if one is due.
-    fn preview_due(&mut self, size: Size) -> Option<Size> {
-        let interval = self.preview_interval?;
-        if self.shared.preview_hidden.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.next_preview = Some(crate::capture::next_preview_deadline(Instant::now(), self.next_preview, interval, self.fps)?);
-        let (w, h) = (size.0 as usize, size.1 as usize);
-        let pw = self.shared.preview_width.load(Ordering::Relaxed).clamp(64.min(w), w);
-        Some((pw as u32, (h * pw / w).max(1) as u32))
-    }
-
     /// Whether frames can come as DMA-BUFs, and in which formats: when recording, on a GPU that
     /// has encoded such frames, if it has had any.
     fn gpu_formats(&self) -> Option<String> {
@@ -262,16 +202,6 @@ impl Handler {
             return None;
         }
         gpu::formats()
-    }
-}
-
-/// Shows an RGBA preview picture of `size`.
-fn show_preview(shared: &Shared, (w, h): Size, rgba: Vec<u8>) {
-    let mut preview = shared.preview.lock().unwrap();
-    let changed = crate::capture::set_preview(&mut preview, rgba, [w as usize, h as usize]);
-    drop(preview);
-    if changed && let Some(ctx) = &shared.repaint {
-        crate::capture::repaint_for_picture(ctx);
     }
 }
 
@@ -349,32 +279,16 @@ impl Session {
                         Some(monitor) => screen(monitor, opts, &shared, &stop),
                         None => run(opts, &shared, &stop, &asking),
                     };
-                    if let Err(e) = result {
-                        *shared.error.lock().unwrap() = Some(e);
-                    }
-                    shared.finished.store(true, Ordering::Release);
-                    if let Some(ctx) = &shared.repaint {
-                        ctx.request_repaint();
-                    }
+                    shared.finish(result.err());
                 }
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { shared, thread: Some(thread), stop, asking })
     }
 
-    /// The capture ended: the source went away, sharing was stopped, or the portal failed.
-    pub fn is_finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Acquire)
-    }
-
     /// Size of the source, once a frame has arrived.
     pub fn source_size(&self) -> Option<(u32, u32)> {
         self.shared.last_frame.lock().unwrap().as_ref().and_then(frame_size)
-    }
-
-    /// The size the recording was set up for, once its encoder exists.
-    pub fn recorded_area(&self) -> Option<(u32, u32)> {
-        *self.shared.recorded_area.lock().unwrap()
     }
 
     /// The newest captured frame as RGBA pixels: (width, height, pixels).
@@ -398,18 +312,10 @@ impl Session {
         Ok((w, h, rgba))
     }
 
-    /// Stops capturing and hands back the encoder (if recording) so it can be finalized.
-    /// The error is whatever made the capture end, if anything.
-    pub fn stop(mut self) -> (Option<Encoder>, Option<String>) {
-        self.halt();
-        let error = self.shared.error.lock().unwrap().take();
-        (self.shared.encoder.lock().unwrap().take(), error)
-    }
-
     /// Waits for the capture thread, unless it is waiting for the portal: the user may take any
     /// time to answer its dialog, and waiting froze the window until then. That thread ends by
     /// itself once the portal answers.
-    fn halt(&mut self) {
+    pub(crate) fn halt(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take()
             && !self.asking.load(Ordering::SeqCst)
@@ -572,20 +478,17 @@ fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how:
     // The sink keeps only the newest frame, and `take_frames` takes no more than the session uses.
     // Not videorate, which guessed the rate from the first two frames where the desktop states none
     // (GNOME, KDE Plasma, Sway): down to one a second for the whole recording.
-    let pipeline = gst::parse::launch(&format!(
+    let pipeline = launch(&format!(
         "pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=1000 {convert} \
          ! appsink name=sink max-buffers=1 drop=true sync=false",
         fd = cast.fd.as_raw_fd(),
         node = cast.node,
-    ))
-    .map_err(|e| e.to_string())?
-    .downcast::<gst::Pipeline>()
-    .map_err(|_| "not a pipeline".to_owned())?;
+    ))?;
     handler.scaler = None;
     if on_gpu && handler.preview_interval.is_some() {
         let shared = handler.shared.clone();
         // Without one there is no preview; the recording goes on.
-        handler.scaler = gpu::Scaler::new(move |size, rgba| show_preview(&shared, size, rgba)).ok();
+        handler.scaler = gpu::Scaler::new(move |size, rgba| shared.show_preview(size, rgba)).ok();
     }
     let result = take_frames(&pipeline, handler, stop, on_gpu);
     let _ = pipeline.set_state(gst::State::Null);
@@ -597,7 +500,7 @@ fn stream_as(cast: &portal::Cast, handler: &mut Handler, stop: &AtomicBool, how:
 /// asked to stop or the stream ends. One taking frames on the GPU (`on_gpu`) ends if none comes
 /// in its first seconds, before recording.
 fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
-    let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
+    let sink: gst_app::AppSink = by_name(pipeline, "sink")?;
     // An empty one (see `on_frame`) would take the place of the picture waiting in the sink, maybe
     // the last before the screen goes still.
     if let Some(pad) = sink.static_pad("sink") {
@@ -733,9 +636,9 @@ mod tests {
         // As pipewiresrc says it: a tag before the pictures, which come 4×2 pixels, on their side.
         // On the GPU nothing turns them, so it has to be known.
         for (through, turn, size, known) in [(UPRIGHT, "rotate-90", (2, 4), None), (UPRIGHT, "rotate-0", (4, 2), Some(false)), ("", "rotate-90", (4, 2), Some(true))] {
-            let pipeline = gst::parse::launch(&format!("appsrc name=src format=time {through} ! appsink name=sink sync=false")).unwrap().downcast::<gst::Pipeline>().unwrap();
-            let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
-            let sink = pipeline.by_name("sink").unwrap().downcast::<gst_app::AppSink>().unwrap();
+            let pipeline = launch(&format!("appsrc name=src format=time {through} ! appsink name=sink sync=false")).unwrap();
+            let src: gst_app::AppSrc = by_name(&pipeline, "src").unwrap();
+            let sink: gst_app::AppSink = by_name(&pipeline, "sink").unwrap();
             let caps = gst::Caps::builder("video/x-raw").field("format", "BGRx").field("width", 4i32).field("height", 2i32).field("framerate", gst::Fraction::new(0, 1)).build();
             src.set_caps(Some(&caps));
             pipeline.set_state(gst::State::Playing).unwrap();
@@ -758,11 +661,8 @@ mod tests {
     /// (without a rate), and gives how many frames it took and the last one's first byte.
     fn taken(fps: u32, gaps: &[u64]) -> (u64, u8) {
         gst::init().unwrap();
-        let pipeline = gst::parse::launch("appsrc name=src is-live=true format=time do-timestamp=true ! appsink name=sink max-buffers=1 drop=true sync=false")
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-        let src = pipeline.by_name("src").unwrap().downcast::<gst_app::AppSrc>().unwrap();
+        let pipeline = launch("appsrc name=src is-live=true format=time do-timestamp=true ! appsink name=sink max-buffers=1 drop=true sync=false").unwrap();
+        let src: gst_app::AppSrc = by_name(&pipeline, "src").unwrap();
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "BGRx")
             .field("width", 64i32)

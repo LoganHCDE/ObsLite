@@ -7,7 +7,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -38,10 +38,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HRESULT, Interface, factory};
 use windows_capture::settings::MinimumUpdateIntervalSettings;
 
-use super::capture::{display_connected, update_interval};
+use super::capture::{CaptureThread, display_connected, update_interval};
 use super::encoder::Com;
 use crate::i18n::tr;
-use super::preview::Converter;
+use super::preview::{Converter, same_size_and_format};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -50,18 +50,16 @@ type BoxError = Box<dyn Error + Send + Sync>;
 /// be kept without a copy; it is changed only with the context's lock held.
 pub type OnFrame = Box<dyn FnMut(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D) -> Result<(), BoxError> + Send>;
 
-/// A running duplication of one monitor, on its own thread.
-pub struct Duplication {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<(), String>>>,
-}
+/// A screen ready to be duplicated: on the calling thread, on the device of another capture
+/// (`open_on`). `start` duplicates one on a thread and a device of its own.
+pub struct Screen((Output, IDXGIOutputDuplication));
 
-impl Duplication {
+impl Screen {
     /// Starts duplicating `monitor`, at most `fps` pictures a second, each handed to `on_frame`;
     /// `on_end` runs when the thread ends. Fails when the monitor cannot be duplicated: Tinycorder
     /// runs on another graphics card than the screen's (some laptops), the screen is rotated, or
     /// too many apps are duplicating it.
-    pub fn start(monitor: isize, fps: u32, cursor: bool, mut on_frame: OnFrame, on_end: Box<dyn FnOnce() + Send>) -> Result<Self, String> {
+    pub fn start(monitor: isize, fps: u32, cursor: bool, mut on_frame: OnFrame, on_end: Box<dyn FnOnce() + Send>) -> Result<CaptureThread, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (started, is_started) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -88,37 +86,13 @@ impl Duplication {
             })
             .map_err(|e| e.to_string())?;
         match is_started.recv() {
-            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(CaptureThread::display(stop, thread)),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
             }
             Err(_) => Err(thread.join().err().map_or_else(|| "display capture ended".into(), |_| "display capture crashed".into())),
         }
-    }
-
-    /// The thread ended (an error, or stopped).
-    pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    /// Stops the thread and returns the error it ended with, if any.
-    pub fn stop(mut self) -> Result<(), String> {
-        self.end()
-    }
-
-    fn end(&mut self) -> Result<(), String> {
-        self.stop.store(true, Ordering::Release);
-        match self.thread.take() {
-            Some(t) => t.join().unwrap_or_else(|_| Err("display capture crashed".into())),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for Duplication {
-    fn drop(&mut self) {
-        let _ = self.end();
     }
 }
 
@@ -138,12 +112,9 @@ fn open_soon<T>(open: impl Fn() -> windows::core::Result<T>, passing: &[HRESULT]
     }
 }
 
-/// A screen ready to be duplicated on the calling thread, on the device of another capture.
-pub struct Screen((Output, IDXGIOutputDuplication));
-
 impl Screen {
     /// Fails when `device` is not on the graphics card the screen is connected to, or as
-    /// [`Duplication::start`] does.
+    /// [`Screen::start`] does.
     pub fn open_on(monitor: isize, device: &ID3D11Device) -> windows::core::Result<Self> {
         Output::open(HMONITOR(monitor as *mut _), Some(device)).map(Self)
     }
@@ -412,12 +383,7 @@ fn copy(output: &Output, desktop: &ID3D11Texture2D, picture: &mut Option<Com<ID3
         return Ok(false);
     }
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    let same = picture.as_ref().is_some_and(|p| {
-        let mut have = D3D11_TEXTURE2D_DESC::default();
-        unsafe { p.0.GetDesc(&mut have) };
-        (have.Width, have.Height, have.Format) == (desc.Width, desc.Height, desc.Format)
-    });
-    if !same {
+    if picture.as_ref().is_none_or(|p| !same_size_and_format(&p.0, &desc)) {
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         desc.CPUAccessFlags = 0;
@@ -796,7 +762,7 @@ mod tests {
             let ended = ended.clone();
             move || ended.store(true, Ordering::Release)
         });
-        let Ok(duplication) = Duplication::start(monitor.0 as isize, 30, true, on_frame, on_end) else {
+        let Ok(duplication) = Screen::start(monitor.0 as isize, 30, true, on_frame, on_end) else {
             return eprintln!("skipped, the screen cannot be duplicated here");
         };
         // The first picture comes at once, even on a still screen.

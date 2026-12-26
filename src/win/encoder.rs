@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11_BOX, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Query, ID3D11RenderTargetView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{BOOL, Interface};
 
@@ -30,6 +30,7 @@ use crate::i18n::tr;
 use crate::fmp4::{Format, Mp4};
 use crate::media::{self, Audio, Clock, Packet, TICKS_PER_SECOND};
 use super::mf::{AAC_BITRATE, Aac, Converter, H264, Media, Scaler, VideoEvent};
+use super::preview::{canvas_desc, texture_desc};
 pub use super::mf::list_hardware_encoders_early;
 
 /// Queued NV12 frames (200 ms at 60 fps, about 3 MB each at 1080p), made as they are first
@@ -156,16 +157,7 @@ fn draw_overlay(
 
 /// A BGRA texture of `rect`'s size, like the canvas.
 fn bgra_texture(device: &ID3D11Device, (_, _, w, h): PixelRect) -> Option<Com<ID3D11Texture2D>> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        ..Default::default()
-    };
+    let desc = texture_desc((w, h), DXGI_FORMAT_B8G8R8A8_UNORM);
     let mut texture = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
     texture.map(Com)
@@ -258,17 +250,6 @@ impl Encoder {
     ) -> Result<Self, String> {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let media = Media::start().map_err(|e| e.to_string())?;
-        Self::create(device, s, clock, started, outputs, media)
-    }
-
-    fn create(
-        device: &ID3D11Device,
-        s: EncoderSettings,
-        clock: Arc<Clock>,
-        started: Arc<AtomicBool>,
-        outputs: Arc<Mutex<Outputs>>,
-        media: Media,
-    ) -> Result<Self, String> {
         let fps = s.fps.max(1);
         let h264 = H264::new(device, s.output, fps, s.bitrate)
             .map_err(|e| tr!("no se pudo iniciar el codificador H.264: {}", "could not start the H.264 encoder: {}", e))?;
@@ -489,12 +470,7 @@ impl Drop for Encoder {
 /// the setup size it is.
 fn place(size: (u32, u32), canvas: (u32, u32), stretch: bool, area: (u32, u32)) -> RECT {
     if stretch && (size.0 & !1, size.1 & !1) == area {
-        RECT {
-            left: 0,
-            top: 0,
-            right: canvas.0 as i32,
-            bottom: canvas.1 as i32,
-        }
+        super::mf::full_rect(canvas)
     } else {
         fit(size, canvas)
     }
@@ -539,18 +515,7 @@ fn canvas_texture(
     device: &ID3D11Device,
     (w, h): (u32, u32),
 ) -> windows::core::Result<(ID3D11Texture2D, ID3D11RenderTargetView, Vec<Com<ID3D11Query>>, ID3D11DeviceContext)> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
+    let desc = canvas_desc((w, h));
     let mut texture = None;
     let mut target = None;
     let mut converted = Vec::new();
@@ -822,6 +787,8 @@ fn encode_audio(inner: &Inner, aacs: Vec<Com<Aac>>, rx: Receiver<(u8, Vec<u8>)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::mf::tests::test_device;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 
     fn rect(r: RECT) -> (i32, i32, i32, i32) {
         (r.left, r.top, r.right, r.bottom)
@@ -829,16 +796,8 @@ mod tests {
 
     #[test]
     fn the_canvas_turns_on_the_device_lock_itself() {
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice};
         unsafe {
-            let mut device = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            if D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None)
-                .is_err()
-            {
-                return eprintln!("skipped, no GPU");
-            }
+            let Ok(device) = test_device(D3D_DRIVER_TYPE_HARDWARE) else { return eprintln!("skipped, no GPU") };
             let device = device.unwrap();
             let lock = device.GetImmediateContext().unwrap().cast::<ID3D11Multithread>().unwrap();
             // As when the screenshot copy, which used to be the only one to turn it on, failed.
@@ -852,20 +811,10 @@ mod tests {
 
     #[test]
     fn a_moved_webcam_leaves_the_screen_behind_it() {
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-            D3D11_USAGE_STAGING, D3D11CreateDevice,
-        };
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING};
         const GREY: [u8; 4] = [128, 128, 128, 255];
         const MAGENTA: [u8; 4] = [255, 0, 255, 255];
-        let mut device = None;
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        if unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None) }
-            .is_err()
-        {
-            return eprintln!("skipped, no GPU");
-        }
+        let Ok(device) = test_device(D3D_DRIVER_TYPE_HARDWARE) else { return eprintln!("skipped, no GPU") };
         let device = device.unwrap();
         let ctx = unsafe { device.GetImmediateContext() }.unwrap();
         // A still 64×64 screen, all grey.
@@ -873,15 +822,9 @@ mod tests {
         unsafe { ctx.UpdateSubresource(&canvas.0, 0, None, GREY.repeat(64 * 64).as_ptr().cast(), 64 * 4, 0) };
         let pixel = |x: usize, y: usize| -> [u8; 4] {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: 64,
-                Height: 64,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_STAGING,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
+                ..texture_desc((64, 64), DXGI_FORMAT_B8G8R8A8_UNORM)
             };
             let mut staging = None;
             unsafe {
@@ -1027,16 +970,11 @@ mod tests {
     #[test]
     #[ignore]
     fn a_hardware_encoder_that_fails_at_once_gives_way_to_the_software_one() {
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice};
         const SIZE: (u32, u32) = (640, 360);
         let _alone = crate::win::mf::tests::HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let _media = Media::start().unwrap();
-        let mut device = None;
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None) }.unwrap();
-        let device = device.unwrap();
+        let device = test_device(D3D_DRIVER_TYPE_HARDWARE).unwrap().unwrap();
         let h264 = H264::new(&device, SIZE, 30, 2_000_000).unwrap();
         if !h264.break_it() {
             return eprintln!("skipped, no hardware H.264 encoder");
@@ -1082,20 +1020,11 @@ mod tests {
     fn stretch_to_screen_fills_the_whole_canvas() {
         let canvas = (1920, 1080);
         let area = (1350, 1080);
-        assert_eq!(
-            rect(place((1350, 1080), canvas, true, area)),
-            (0, 0, 1920, 1080)
-        );
         // An odd-sized window: the frame is made even before it is compared with the
         // setup size, so it is stretched like the even frame it is.
-        assert_eq!(
-            rect(place((1351, 1081), canvas, true, area)),
-            (0, 0, 1920, 1080)
-        );
-        assert_eq!(
-            rect(place((2560, 1440), canvas, true, (2560, 1440))),
-            (0, 0, 1920, 1080)
-        );
+        for (source, setup) in [(area, area), ((1351, 1081), area), ((2560, 1440), (2560, 1440))] {
+            assert_eq!(rect(place(source, canvas, true, setup)), (0, 0, 1920, 1080), "{source:?}");
+        }
         assert_eq!(
             rect(place((1350, 1080), canvas, false, area)),
             (285, 0, 1635, 1080),

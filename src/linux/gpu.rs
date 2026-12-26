@@ -10,7 +10,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
 
-use super::encoder::{play, posted_error};
+use super::encoder::{by_name, launch, on_sample, play, posted_error};
 use crate::i18n::tr;
 
 /// The formats a desktop sends screens in: BGRA, BGRx, RGBA and RGBx.
@@ -94,17 +94,11 @@ impl Scaler {
     /// `on_picture` gets each picture: (size, RGBA pixels).
     pub fn new(on_picture: impl Fn((u32, u32), Vec<u8>) + Send + Sync + 'static) -> Result<Self, String> {
         let (pipeline, src, size, sink) = to_memory()?;
-        sink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some((w, h, rgba)) = rgba(&sample) {
-                        on_picture((w, h), rgba);
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
+        on_sample(&sink, move |sample| {
+            if let Some((w, h, rgba)) = rgba(&sample) {
+                on_picture((w, h), rgba);
+            }
+        });
         play(&pipeline)?;
         Ok(Self { pipeline, src, size, scaled_to: None })
     }
@@ -143,23 +137,17 @@ pub fn download(picture: &gst::Sample, size: (u32, u32)) -> Result<(u32, u32, Ve
 /// A pipeline that brings frames on the GPU into memory: its source, the filter that sets the
 /// size, and its sink.
 fn to_memory() -> Result<(gst::Pipeline, gst_app::AppSrc, gst::Element, gst_app::AppSink), String> {
-    let pipeline = gst::parse::launch(
+    let pipeline = launch(
         "appsrc name=src is-live=true format=time block=false max-bytes=0 max-buffers=2 leaky-type=downstream \
          ! vapostproc name=scale ! capsfilter name=size ! appsink name=sink max-buffers=1 drop=true sync=false",
-    )
-    .map_err(|e| e.to_string())?
-    .downcast::<gst::Pipeline>()
-    .map_err(|_| "not a pipeline".to_owned())?;
+    )?;
     share_display(&pipeline);
-    let by_name = |name: &str| pipeline.by_name(name).ok_or_else(|| format!("no element {name}"));
-    let scale = by_name("scale")?;
+    let scale: gst::Element = by_name(&pipeline, "scale")?;
     // Text stays legible in a scaled-down preview (not every driver has the choice).
     if scale.has_property("scale-method") {
         scale.set_property_from_str("scale-method", "hq");
     }
-    let src = by_name("src")?.downcast::<gst_app::AppSrc>().map_err(|_| "no appsrc")?;
-    let sink = by_name("sink")?.downcast::<gst_app::AppSink>().map_err(|_| "no appsink")?;
-    let size = by_name("size")?;
+    let (src, sink, size) = (by_name(&pipeline, "src")?, by_name(&pipeline, "sink")?, by_name(&pipeline, "size")?);
     Ok((pipeline, src, size, sink))
 }
 

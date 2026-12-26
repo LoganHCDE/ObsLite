@@ -585,46 +585,24 @@ mod tests {
         assert!(found.iter().all(|(k, _)| k != b"moof"), "still fragmented: {found:?}");
         assert_eq!(found.iter().filter(|(k, _)| k == b"moov").count(), 1, "{found:?}");
         // The index the conversion wrote (the first one is in the data now).
-        let mut at = 0;
-        for (kind, size) in &found {
-            if kind == b"moov" {
-                break;
-            }
-            at += size;
-        }
+        let at: usize = found.iter().take_while(|(kind, _)| kind != b"moov").map(|(_, size)| size).sum();
         let moov = &file[at..at + found.iter().find(|(k, _)| k == b"moov").unwrap().1];
+        let positions = |kind: &'static [u8; 4]| moov.windows(4).enumerate().filter_map(move |(at, w)| (w == kind).then_some(at));
+        let word = |at: usize| u32::from_be_bytes(moov[at..at + 4].try_into().unwrap());
         // Each track's sample sizes are listed in `stsz` (count after version and default size).
-        let counts: Vec<u32> = moov
-            .windows(4)
-            .enumerate()
-            .filter(|(_, w)| w == b"stsz")
-            .map(|(at, _)| u32::from_be_bytes(moov[at + 12..at + 16].try_into().unwrap()))
-            .collect();
+        let counts: Vec<u32> = positions(b"stsz").map(|at| word(at + 12)).collect();
         let expected: Vec<u32> = std::iter::once(frames as u32).chain(std::iter::repeat_n(next_audio as u32, tracks)).collect();
         assert_eq!(counts, expected);
         // Video is track 1, the audio tracks follow in order, each with its own blocks (their
         // bytes say which track they were written to).
-        let first_bytes: Vec<u8> = moov
-            .windows(4)
-            .enumerate()
-            .filter(|(_, w)| w == b"stco")
-            .map(|(at, _)| file[u32::from_be_bytes(moov[at + 12..at + 16].try_into().unwrap()) as usize])
-            .collect();
+        let first_bytes: Vec<u8> = positions(b"stco").map(|at| file[word(at + 12) as usize]).collect();
         assert_eq!(first_bytes, (1..=1 + tracks as u8).collect::<Vec<_>>());
-        let ids: Vec<u32> = moov
-            .windows(4)
-            .enumerate()
-            .filter(|(_, w)| w == b"tkhd")
-            .map(|(at, _)| u32::from_be_bytes(moov[at + 16..at + 20].try_into().unwrap()))
-            .collect();
+        let ids: Vec<u32> = positions(b"tkhd").map(|at| word(at + 16)).collect();
         assert_eq!(ids, (1..=1 + tracks as u32).collect::<Vec<_>>());
         // Each track's flags (1 enabled, 2 in the movie) and alternate group: with several audio
         // tracks only the last, the mix, is played by default; one track is left as it was.
-        let tkhds: Vec<(u8, u16)> = moov
-            .windows(4)
-            .enumerate()
-            .filter(|(_, w)| w == b"tkhd")
-            .map(|(at, _)| (moov[at + 7], u16::from_be_bytes(moov[at + 38..at + 40].try_into().unwrap())))
+        let tkhds: Vec<(u8, u16)> = positions(b"tkhd")
+            .map(|at| (moov[at + 7], u16::from_be_bytes(moov[at + 38..at + 40].try_into().unwrap())))
             .collect();
         let audio: Vec<(u8, u16)> = match tracks {
             1 => vec![(3, 0)],

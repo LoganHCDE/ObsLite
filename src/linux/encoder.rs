@@ -292,61 +292,35 @@ impl Encoder {
             output: outputs,
         });
 
-        let sink = by_name::<gst_app::AppSink>(&video, "sink")?;
         let out = inner.output.clone();
-        sink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if let Some(packet) = to_packet(&sample) {
-                        let caps = sample.caps().map(|c| c.to_owned());
-                        out.lock().unwrap().video(packet, || caps.ok_or_else(|| "no H.264 caps".to_owned()));
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
+        on_sample(&by_name::<gst_app::AppSink>(&video, "sink")?, move |sample| {
+            if let Some(packet) = to_packet(&sample) {
+                let caps = sample.caps().map(|c| c.to_owned());
+                out.lock().unwrap().video(packet, || caps.ok_or_else(|| "no H.264 caps".to_owned()));
+            }
+        });
         if frames.is_some() {
             // The callback must not keep the encoder alive: it lives as long as the pipeline.
             let weak = Arc::downgrade(&inner);
-            by_name::<gst_app::AppSink>(&video, "surfaces")?.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let (Some(inner), Some(surface)) = (weak.upgrade(), sample.buffer_owned()) else { return Ok(gst::FlowSuccess::Ok) };
-                        *inner.latest.lock().unwrap() = Some(Picture::Surface(surface));
-                        inner.ready.store(true, Ordering::Release);
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
+            on_sample(&by_name::<gst_app::AppSink>(&video, "surfaces")?, move |sample| {
+                let (Some(inner), Some(surface)) = (weak.upgrade(), sample.buffer_owned()) else { return };
+                *inner.latest.lock().unwrap() = Some(Picture::Surface(surface));
+                inner.ready.store(true, Ordering::Release);
+            });
             let weak = Arc::downgrade(&inner);
-            by_name::<gst_app::AppSink>(&video, "sources")?.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if let Some(inner) = weak.upgrade() {
-                            *inner.source.lock().unwrap() = Some(sample);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
+            on_sample(&by_name::<gst_app::AppSink>(&video, "sources")?, move |sample| {
+                if let Some(inner) = weak.upgrade() {
+                    *inner.source.lock().unwrap() = Some(sample);
+                }
+            });
         }
         for (track, a) in (0..).zip(&audio) {
-            let sink = by_name::<gst_app::AppSink>(&a.pipeline, "sink")?;
             let out = inner.output.clone();
-            sink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if let Some(packet) = to_packet(&sample) {
-                            out.lock().unwrap().audio(vec![Packet { key: true, track, ..packet }]);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
+            on_sample(&by_name::<gst_app::AppSink>(&a.pipeline, "sink")?, move |sample| {
+                if let Some(packet) = to_packet(&sample) {
+                    out.lock().unwrap().audio(vec![Packet { key: true, track, ..packet }]);
+                }
+            });
         }
 
         let pipelines = || std::iter::once(&video).chain(audio.iter().map(|a| &a.pipeline));
@@ -889,21 +863,10 @@ fn compose(cache: &mut Option<Composed>, picture: &Arc<Vec<u8>>, (overlay, rect)
         }
         None => picture.as_ref().clone(),
     };
-    paste(&mut pixels, width, *rect, overlay);
+    crate::camera::paste(&mut pixels, width as usize * 4, *rect, overlay);
     let pixels = Arc::new(pixels);
     *cache = Some(Composed { picture: picture.clone(), overlay: overlay.clone(), rect: *rect, pixels: pixels.clone() });
     pixels
-}
-
-/// Draws `pixels` (packed, `rect` sized) onto a `width`-pixel-wide picture.
-fn paste(picture: &mut [u8], width: u32, rect: PixelRect, pixels: &[u8]) {
-    let (x, y, w, h) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
-    let width = width as usize;
-    for row in 0..h {
-        let start = ((y + row) * width + x) * 4;
-        let Some(dst) = picture.get_mut(start..start + w * 4) else { break };
-        dst.copy_from_slice(&pixels[row * w * 4..(row + 1) * w * 4]);
-    }
 }
 
 /// The encoded buffer of `sample` as a packet (times in 100 ns units). Times are taken as
@@ -1190,15 +1153,26 @@ fn aac_caps() -> gst::Caps {
         .build()
 }
 
-fn launch(description: &str) -> Result<gst::Pipeline, String> {
+pub(super) fn launch(description: &str) -> Result<gst::Pipeline, String> {
     gst::parse::launch(description)
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_owned())
 }
 
-fn by_name<T: IsA<gst::Element>>(pipeline: &gst::Pipeline, name: &str) -> Result<T, String> {
+pub(super) fn by_name<T: IsA<gst::Element>>(pipeline: &gst::Pipeline, name: &str) -> Result<T, String> {
     pipeline.by_name(name).and_then(|e| e.downcast::<T>().ok()).ok_or_else(|| format!("no element {name}"))
+}
+
+pub(super) fn on_sample(sink: &gst_app::AppSink, mut f: impl FnMut(gst::Sample) + Send + 'static) {
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                f(sink.pull_sample().map_err(|_| gst::FlowError::Eos)?);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
 }
 
 /// Starts `pipeline`. If it cannot start, it goes back to NULL (a pipeline must not be dropped
@@ -1545,7 +1519,7 @@ mod tests {
     fn the_webcam_is_pasted_in_place() {
         let mut picture = vec![0u8; 4 * 3 * 4];
         let webcam = vec![9u8; 2 * 2 * 4];
-        paste(&mut picture, 4, (1, 1, 2, 2), &webcam);
+        crate::camera::paste(&mut picture, 4 * 4, (1, 1, 2, 2), &webcam);
         let painted: Vec<(usize, usize)> =
             (0..3).flat_map(|y| (0..4).map(move |x| (x, y))).filter(|&(x, y)| picture[(y * 4 + x) * 4] == 9).collect();
         assert_eq!(painted, [(1, 1), (2, 1), (1, 2), (2, 2)]);

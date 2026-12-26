@@ -133,6 +133,17 @@ pub fn overlay_rect(picture: (u32, u32), camera: (u32, u32), place: Place) -> Pi
     (x, y, w, h)
 }
 
+/// Draws `pixels` (packed, `rect` sized) onto rows `stride` bytes apart.
+#[cfg(unix)]
+pub(crate) fn paste(rows: &mut [u8], stride: usize, rect: PixelRect, pixels: &[u8]) {
+    let (x, y, w, h) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+    for row in 0..h {
+        let start = (y + row) * stride + x * 4;
+        let Some(dst) = rows.get_mut(start..start + w * 4) else { break };
+        dst.copy_from_slice(&pixels[row * w * 4..(row + 1) * w * 4]);
+    }
+}
+
 /// Bilinear resize of a packed 4-bytes-per-pixel image. It runs for every webcam picture while
 /// recording, so where each output column samples from is worked out once, not per pixel and
 /// channel, and each pixel's 4 channels are read from two source rows taken as slices.
@@ -291,6 +302,21 @@ impl Camera {
             .expect("spawn camera thread");
         Self { shared, thread: Some(thread), ended }
     }
+
+    /// A camera that runs until dropped, for tests that feed it pictures directly.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self::start_with(
+            |shared, _| {
+                while !shared.stopped() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            },
+            true,
+            None,
+        )
+    }
 }
 
 impl CameraShared {
@@ -424,12 +450,7 @@ mod tests {
 
     #[test]
     fn without_a_recording_camera_pictures_are_needed_twice_per_preview_picture() {
-        let camera = Camera::start_with(|shared, _| {
-            while !shared.stopped() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(())
-        }, true, None);
+        let camera = Camera::idle();
         let shared = &camera.shared;
         assert_eq!(shared.picture_gap(), Duration::ZERO, "before the window says, all of them");
         shared.set_preview_interval(Duration::from_millis(200));
@@ -516,16 +537,7 @@ mod tests {
 
     #[test]
     fn a_replaced_picture_gives_its_pixels_back_once_nothing_holds_them() {
-        let camera = Camera::start_with(
-            |shared, _| {
-                while !shared.stopped() {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Ok(())
-            },
-            true,
-            None,
-        );
+        let camera = Camera::idle();
         let shared = &camera.shared;
         assert_eq!(shared.deliver(picture(), None), None, "nothing replaced");
         assert_eq!(shared.deliver(picture(), None), Some(vec![9; 16]), "the first picture's pixels");
@@ -539,16 +551,7 @@ mod tests {
     fn a_hidden_window_is_not_woken_for_every_camera_picture() {
         for hidden in [false, true] {
             // A camera that runs until it is removed.
-            let camera = Camera::start_with(
-                |shared, _| {
-                    while !shared.stopped() {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Ok(())
-                },
-                true,
-                None,
-            );
+            let camera = Camera::idle();
             camera.shared.hidden.store(hidden, Ordering::Relaxed);
             let ctx = eframe::egui::Context::default();
             let woken = Arc::new(AtomicU64::new(0));
@@ -567,16 +570,7 @@ mod tests {
 
     #[test]
     fn the_window_is_woken_at_the_preview_rate_not_the_cameras() {
-        let camera = Camera::start_with(
-            |shared, _| {
-                while !shared.stopped() {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Ok(())
-            },
-            true,
-            None,
-        );
+        let camera = Camera::idle();
         camera.shared.want_picture_at(Some(Instant::now() + Duration::from_millis(200)));
         let ctx = eframe::egui::Context::default();
         let delays = Arc::new(Mutex::new(Vec::new()));

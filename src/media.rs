@@ -557,6 +557,12 @@ mod tests {
         Packet { data: vec![0; 4].into(), time, duration: 0, key, track: 0 }
     }
 
+    fn recording<M: Muxer>() -> Outputs<M> {
+        let mut outputs = Outputs::default();
+        outputs.start_file(PathBuf::from("rec.mp4"));
+        outputs
+    }
+
     /// 30 fps video with a keyframe every 2 s, and audio every 1024 samples, for `seconds`.
     fn fill(ring: &mut Ring, seconds: i64) {
         let audio_step = 1024 * TICKS_PER_SECOND / 48_000;
@@ -606,8 +612,7 @@ mod tests {
             }
         };
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut outputs = Outputs::<Timing>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<Timing>();
         video(&mut outputs, &written);
         outputs.take_file().unwrap().finish().unwrap();
         assert_eq!(*written.lock().unwrap(), expected, "recording");
@@ -683,8 +688,7 @@ mod tests {
     fn a_replay_buffer_turned_on_during_a_recording_asks_for_a_keyframe() {
         // An encoder that makes only the keyframes asked for.
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut outputs = Outputs::<FakeMuxer>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<FakeMuxer>();
         assert!(outputs.take_keyframe_request());
         let mut key = true;
         for n in 0..100 * 30 {
@@ -775,8 +779,7 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_created_fails_the_recording_once() {
         let calls = Arc::new(Mutex::new(Calls { fail_create: true, ..Calls::default() }));
-        let mut outputs = Outputs::<Broken>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<Broken>();
         outputs.video(packet(0, true), || Ok(calls.clone()));
         assert!(outputs.failed(), "the app must hear of it while recording");
         // 10 s: a packet of each every 0.1 s, a keyframe every second.
@@ -792,8 +795,7 @@ mod tests {
     #[test]
     fn a_recording_that_fails_is_still_finished() {
         let calls = Arc::new(Mutex::new(Calls { fail_finish: true, ..Calls::default() }));
-        let mut outputs = Outputs::<Broken>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<Broken>();
         outputs.video(packet(0, true), || Ok(calls.clone()));
         assert!(!outputs.failed());
         calls.lock().unwrap().fail_write = true;
@@ -807,8 +809,7 @@ mod tests {
     #[test]
     fn audio_waiting_for_the_first_keyframe_reports_a_write_failure() {
         let calls = Arc::new(Mutex::new(Calls { fail_write: true, ..Calls::default() }));
-        let mut outputs = Outputs::<Broken>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<Broken>();
         outputs.audio(vec![packet(0, true)]);
         outputs.video(packet(0, true), || Ok(calls.clone()));
         // The first video packet is held until the next frame. Only the buffered audio has
@@ -837,8 +838,7 @@ mod tests {
     fn a_recording_that_cannot_be_finished_says_where_it_is() {
         // Written whole, but it could not be made a regular MP4: it is there all the same.
         let calls = Arc::new(Mutex::new(Calls { fail_finish: true, ..Calls::default() }));
-        let mut outputs = Outputs::<Broken>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<Broken>();
         outputs.video(packet(0, true), || Ok(calls.clone()));
         outputs.video(packet(10, false), || unreachable!());
         assert!(!outputs.failed());
@@ -885,8 +885,7 @@ mod tests {
 
     #[test]
     fn a_recording_without_frames_is_an_error() {
-        let mut outputs = Outputs::<FakeMuxer>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<FakeMuxer>();
         assert!(outputs.take_file().unwrap().finish().is_err());
         assert!(outputs.take_file().is_none(), "the file is handed out once");
     }
@@ -919,8 +918,7 @@ mod tests {
     #[test]
     fn audio_made_before_a_pause_and_coming_after_it_is_recorded() {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut outputs = Outputs::<FakeMuxer>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<FakeMuxer>();
         let step = TICKS_PER_SECOND / 30;
         outputs.video(Packet { duration: step, ..packet(0, true) }, || Ok(written.clone()));
         outputs.video(Packet { duration: step, ..packet(step, false) }, || unreachable!());
@@ -942,8 +940,7 @@ mod tests {
         // its last frame; at the resume it has caught up, and the file goes on at that frame.
         let step = TICKS_PER_SECOND / 30;
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut outputs = Outputs::<FakeMuxer>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<FakeMuxer>();
         let audio = |outputs: &mut Outputs<FakeMuxer>, n: i64| outputs.audio(vec![packet(n * step, true)]);
         let video = |outputs: &mut Outputs<FakeMuxer>, n: i64, key| outputs.video(Packet { duration: step, ..packet(n * step, key) }, || Ok(written.clone()));
         for n in 0..30 {
@@ -1026,8 +1023,7 @@ mod tests {
     #[test]
     fn pausing_again_before_the_file_goes_on_takes_the_pause_out_once() {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let mut outputs = Outputs::<FakeMuxer>::default();
-        outputs.start_file(PathBuf::from("rec.mp4"));
+        let mut outputs = recording::<FakeMuxer>();
         feed(&mut outputs, &written, 0, 2);
         outputs.set_file_paused(true);
         feed(&mut outputs, &written, 2, 5);

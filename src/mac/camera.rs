@@ -13,15 +13,14 @@ use objc2_av_foundation::{
     AVCaptureOutput, AVCaptureSession, AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput,
     AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
-use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 
+use super::{Picture, with_rows};
 use crate::camera::{CameraDevice, CameraFrame, CameraShared};
 use crate::i18n::tr;
 
@@ -55,11 +54,6 @@ fn access(shared: &CameraShared) -> Result<(), String> {
     )
 }
 
-/// A camera picture as AVFoundation gave it, handed to the capture loop, which copies it.
-struct Picture(CFRetained<CVPixelBuffer>);
-// Pixel buffers may be read from any thread.
-unsafe impl Send for Picture {}
-
 type OnFrame = Box<dyn Fn(Picture) + Send + Sync>;
 
 define_class!(
@@ -92,23 +86,14 @@ impl Output {
 /// pixels, given back by `deliver`): a new buffer of a picture's size for each one is freed again
 /// at once, and macOS keeps such freed buffers in the app's memory for a while.
 fn to_frame(buffer: &CVPixelBuffer, bgra: Vec<u8>) -> Option<CameraFrame> {
-    unsafe {
-        if CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
-            return None;
+    with_rows(buffer, |data, (width, height), stride| {
+        let (w, h) = (width as usize, height as usize);
+        let mut bgra = reuse(bgra, w * 4 * h);
+        for row in data.chunks(stride).take(h) {
+            bgra.extend_from_slice(&row[..w * 4]);
         }
-        let base = CVPixelBufferGetBaseAddress(buffer) as *const u8;
-        let (width, height, stride) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetBytesPerRow(buffer));
-        let frame = (!base.is_null() && stride >= width * 4 && height > 0).then(|| {
-            let data = std::slice::from_raw_parts(base, stride * (height - 1) + width * 4);
-            let mut bgra = reuse(bgra, width * 4 * height);
-            for row in data.chunks(stride).take(height) {
-                bgra.extend_from_slice(&row[..width * 4]);
-            }
-            CameraFrame { width: width as u32, height: height as u32, bgra }
-        });
-        CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
-        frame
-    }
+        CameraFrame { width, height, bgra }
+    })
 }
 
 /// `bgra` emptied, to copy a picture of `size` bytes into, if it holds exactly that many: a

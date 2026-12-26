@@ -1,12 +1,18 @@
 //! Capture sources, recording settings and picture helpers shared by every platform. The
 //! capture session itself is platform code (`platform::capture`).
 
-use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::camera::{CameraShared, Place};
 use crate::config::{Quality, Region, Resolution};
 use crate::i18n::tr;
+use crate::media::Clock;
 
 pub use crate::platform::capture::{Session, app_running, list_audio_apps, list_sources};
 #[cfg(any(windows, target_os = "macos"))]
@@ -114,6 +120,157 @@ pub struct PreviewFrame {
     pub size: [usize; 2],
     pub rgba: Vec<u8>,
     pub seq: u64,
+}
+
+type Size = (u32, u32);
+
+/// State shared between the capture, the audio mixer and the UI.
+pub struct Shared<Frame, Encoder, Outputs> {
+    pub preview: Mutex<Option<PreviewFrame>>,
+    /// Width in screen pixels the preview is drawn at; frames are scaled down to it, not further.
+    pub preview_width: AtomicUsize,
+    /// Set while the window is not shown (minimized, or covered where the system says so):
+    /// nothing would draw the preview, so no preview pictures are made.
+    pub preview_hidden: AtomicBool,
+    /// The window's handle (0: none), to tell when another window hides it whole (`covered`).
+    #[cfg(windows)]
+    pub window: AtomicIsize,
+    /// A frame was saved while the preview was hidden.
+    #[cfg(windows)]
+    pub(crate) preview_stale: AtomicBool,
+    /// When the last frame came that was left out of the preview, as its next picture was not due
+    /// yet, in milliseconds since `created` (0: none since the last picture).
+    #[cfg(windows)]
+    pub(crate) preview_behind: AtomicU64,
+    #[cfg(windows)]
+    pub(crate) created: Instant,
+    pub frames: AtomicU64,
+    /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
+    pub clock: Arc<Clock>,
+    /// Set once the encoder is running (on Windows, pulling samples) and the clock has started.
+    pub encoder_ready: Arc<AtomicBool>,
+    pub encoder: Mutex<Option<Encoder>>,
+    /// The recording file and replay buffer; they can be turned on before the encoder exists.
+    pub outputs: Arc<Mutex<Outputs>>,
+    /// Capture size and encoded size, known once the encoder exists.
+    pub sizes: Mutex<Option<(Size, Size)>>,
+    /// The size the recording was set up for, known once the encoder exists.
+    pub recorded_area: Mutex<Option<(u32, u32)>>,
+    /// The newest frame, for screenshots: PipeWire and ScreenCaptureKit only send frames when
+    /// something changes.
+    pub(crate) last_frame: Mutex<Option<Frame>>,
+    /// No preview picture was made of the newest frame: made later, as a still source sends no
+    /// other one.
+    #[cfg(target_os = "macos")]
+    pub(crate) preview_behind: AtomicBool,
+    #[cfg(unix)]
+    pub(crate) finished: AtomicBool,
+    /// It ended because the user stopped it in macOS' own menu.
+    #[cfg(target_os = "macos")]
+    pub(crate) by_user: AtomicBool,
+    #[cfg(unix)]
+    pub(crate) error: Mutex<Option<String>>,
+    pub(crate) repaint: Option<eframe::egui::Context>,
+}
+
+impl<Frame, Encoder, Outputs: Default> Shared<Frame, Encoder, Outputs> {
+    pub(crate) fn new(repaint: Option<eframe::egui::Context>) -> Self {
+        Self {
+            preview: Mutex::new(None),
+            preview_width: AtomicUsize::new(PREVIEW_DEFAULT_WIDTH),
+            preview_hidden: AtomicBool::new(false),
+            #[cfg(windows)]
+            window: AtomicIsize::new(0),
+            #[cfg(windows)]
+            preview_stale: AtomicBool::new(false),
+            #[cfg(windows)]
+            preview_behind: AtomicU64::new(0),
+            #[cfg(windows)]
+            created: Instant::now(),
+            frames: AtomicU64::new(0),
+            clock: Arc::new(Clock::new()),
+            encoder_ready: Arc::new(AtomicBool::new(false)),
+            encoder: Mutex::new(None),
+            outputs: Arc::default(),
+            sizes: Mutex::new(None),
+            recorded_area: Mutex::new(None),
+            last_frame: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            preview_behind: AtomicBool::new(false),
+            #[cfg(unix)]
+            finished: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            by_user: AtomicBool::new(false),
+            #[cfg(unix)]
+            error: Mutex::new(None),
+            repaint,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<Frame, Encoder, Outputs> Shared<Frame, Encoder, Outputs> {
+    /// The capture ended, `error` saying why if it failed.
+    pub(crate) fn finish(&self, error: Option<String>) {
+        if let Some(e) = error {
+            self.error.lock().unwrap().get_or_insert(e);
+        }
+        self.finished.store(true, Ordering::Release);
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The size to make a preview picture of a `size` frame at, if one is due.
+    pub(crate) fn preview_due(&self, interval: Option<Duration>, next: &mut Option<Instant>, fps: u32, size: (u32, u32)) -> Option<(u32, u32)> {
+        let interval = interval?;
+        if self.preview_hidden.load(Ordering::Relaxed) {
+            return None;
+        }
+        *next = Some(next_preview_deadline(Instant::now(), *next, interval, fps)?);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let pw = self.preview_width.load(Ordering::Relaxed).clamp(64.min(w), w);
+        Some((pw as u32, (h * pw / w).max(1) as u32))
+    }
+
+    /// Shows an RGBA preview picture of `size`.
+    pub(crate) fn show_preview(&self, (w, h): (u32, u32), rgba: Vec<u8>) {
+        let mut preview = self.preview.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        let changed = {
+            let seq = preview.as_ref().map_or(0, |p| p.seq + 1);
+            *preview = Some(PreviewFrame { size: [w as usize, h as usize], rgba, seq });
+            true
+        };
+        #[cfg(not(target_os = "macos"))]
+        let changed = set_preview(&mut preview, rgba, [w as usize, h as usize]);
+        drop(preview);
+        if changed && let Some(ctx) = &self.repaint {
+            repaint_for_picture(ctx);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Session {
+    /// The capture ended: the source went away, sharing was stopped, or the portal or
+    /// ScreenCaptureKit failed.
+    pub fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
+    }
+
+    /// The size the recording was set up for, once its encoder exists.
+    pub fn recorded_area(&self) -> Option<(u32, u32)> {
+        *self.shared.recorded_area.lock().unwrap()
+    }
+
+    /// Stops capturing and hands back the encoder (if recording) so it can be finalized.
+    /// The error is whatever made the capture end, if anything.
+    pub fn stop(mut self) -> (Option<crate::platform::encoder::Encoder>, Option<String>) {
+        self.halt();
+        let error = self.shared.error.lock().unwrap().take();
+        (self.shared.encoder.lock().unwrap().take(), error)
+    }
 }
 
 /// Puts a new preview picture in `preview`, unless it is the one already there; says whether it

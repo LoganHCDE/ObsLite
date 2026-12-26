@@ -210,13 +210,10 @@ fn play(
         let jpeg = mode.structure(0).is_some_and(|s| s.name() == "image/jpeg");
         format!("! {mode} {}", if jpeg { "! jpegdec" } else { "" })
     });
-    let pipeline = gst::parse::launch(&format!(
+    let pipeline = super::encoder::launch(&format!(
         "pipewiresrc name=src fd={fd} {mode} ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false",
         fd = fd.as_raw_fd()
-    ))
-    .map_err(|e| e.to_string())?
-    .downcast::<gst::Pipeline>()
-    .map_err(|_| "not a pipeline".to_owned())?;
+    ))?;
     if let Some(src) = pipeline.by_name("src") {
         if !device.is_empty() {
             src.set_property("target-object", device);
@@ -226,7 +223,7 @@ fn play(
         }
         end_on_disconnect(&src);
     }
-    let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
+    let sink: gst_app::AppSink = super::encoder::by_name(&pipeline, "sink")?;
     // Pictures not needed are dropped before they are decoded and converted, not after.
     let gate = Arc::new(Gate::default());
     if let Some(pad) = pipeline.by_name("src").and_then(|src| src.static_pad("src")) {

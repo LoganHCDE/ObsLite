@@ -1,12 +1,10 @@
 //! Global hotkeys through RegisterHotKey (the global-hotkey crate), and a key alone for
 //! push-to-talk (Ctrl, Alt, Shift or Caps Lock) through raw input, which RegisterHotKey cannot take.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use eframe::egui::Key;
-use global_hotkey::hotkey::{self, Code, HotKey};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -21,13 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WM_TIMER,
 };
 use windows::core::w;
-
-use crate::hotkeys::Binding;
-
-/// Whether `key` can be part of a global hotkey.
-pub fn supports(key: Key) -> bool {
-    code(key).is_some()
-}
 
 /// Whether `key` can be a hotkey by itself, for push-to-talk: Ctrl, Alt and Shift on either side,
 /// and Caps Lock, which type nothing when held.
@@ -50,7 +41,7 @@ pub fn other_key_down() -> bool {
 
 /// A key watched alone, as raw input and Windows name it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LoneKey {
+pub(crate) struct LoneKey {
     scan_code: u16,
     /// Whether raw input sends it with the E0 flag: the right-hand Ctrl and Alt.
     e0: bool,
@@ -76,7 +67,7 @@ fn lone_key(key: Key) -> Option<LoneKey> {
 }
 
 /// The key of a hotkey that is a key alone ("ControlLeft").
-fn lone_key_of(text: &str) -> Option<LoneKey> {
+pub(crate) fn lone_key_of(text: &str) -> Option<LoneKey> {
     lone_key(Key::from_name(text)?)
 }
 
@@ -224,13 +215,13 @@ const ALTGR_TIMER: usize = 2;
 /// Watches keys alone: Windows sends this thread every key going down or up (raw input, with no
 /// hook), only while one is set. Nothing is polled, except a held key every 50 ms until it is let
 /// go. Dropping it stops the thread.
-struct LoneListener {
+pub(crate) struct LoneListener {
     window: isize,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LoneListener {
-    fn start(keys: Vec<(LoneKey, usize)>, on_key: Arc<dyn Fn(usize, bool) + Send + Sync>) -> Result<Self, String> {
+    pub(crate) fn start(keys: Vec<(LoneKey, usize)>, on_key: Arc<dyn Fn(usize, bool) + Send + Sync>) -> Result<Self, String> {
         let (ready, started) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("hotkeys-alone".into())
@@ -326,127 +317,12 @@ fn read_key(input: LPARAM) -> Option<(u16, u16)> {
     Some((keyboard.MakeCode, keyboard.Flags))
 }
 
-/// Parses "Ctrl+Alt+R" into a hotkey that can be registered.
-fn parse(text: &str) -> Option<HotKey> {
-    let mut parts: Vec<&str> = text.split('+').collect();
-    let key = Key::from_name(parts.pop()?)?;
-    let mut mods = hotkey::Modifiers::empty();
-    for part in parts {
-        mods |= match part {
-            "Ctrl" => hotkey::Modifiers::CONTROL,
-            "Alt" => hotkey::Modifiers::ALT,
-            "Shift" => hotkey::Modifiers::SHIFT,
-            _ => return None,
-        };
-    }
-    Some(HotKey::new((!mods.is_empty()).then_some(mods), code(key)?))
-}
-
-fn code(key: Key) -> Option<Code> {
-    // Named differently in egui and in keyboard-types.
-    let renamed = match key {
-        Key::ArrowUp => Some(Code::ArrowUp),
-        Key::ArrowDown => Some(Code::ArrowDown),
-        Key::ArrowLeft => Some(Code::ArrowLeft),
-        Key::ArrowRight => Some(Code::ArrowRight),
-        Key::Equals => Some(Code::Equal),
-        Key::OpenBracket => Some(Code::BracketLeft),
-        Key::CloseBracket => Some(Code::BracketRight),
-        Key::Backtick => Some(Code::Backquote),
-        _ => None,
-    };
-    if renamed.is_some() {
-        return renamed;
-    }
-    let name = key.name();
-    let code = match name.as_bytes() {
-        [c] if c.is_ascii_uppercase() => format!("Key{name}"),
-        [c] if c.is_ascii_digit() => format!("Digit{name}"),
-        _ => name.to_owned(),
-    };
-    code.parse().ok()
-}
-
-pub struct GlobalHotkeys {
-    manager: GlobalHotKeyManager,
-    /// Registered hotkeys and the index of their binding, shared with the event handler.
-    bound: Arc<Mutex<Vec<(HotKey, usize)>>>,
-    on_key: Arc<dyn Fn(usize, bool) + Send + Sync>,
-    /// Watches the keys bound alone, while there are any.
-    lone: Option<LoneListener>,
-}
-
-impl GlobalHotkeys {
-    /// Starts listening; `on_key` gets the index (in the last `bind`) of a hotkey and whether it
-    /// was pressed (`true`) or let go. Letting go is noticed by checking the key every 50 ms,
-    /// only while it is held.
-    pub fn new(on_key: impl Fn(usize, bool) + Send + Sync + 'static) -> Result<Self, String> {
-        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-        let bound: Arc<Mutex<Vec<(HotKey, usize)>>> = Arc::default();
-        let handler_bound = bound.clone();
-        let on_key: Arc<dyn Fn(usize, bool) + Send + Sync> = Arc::new(on_key);
-        let handler_on_key = on_key.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            let index = handler_bound.lock().unwrap().iter().find(|(hotkey, _)| hotkey.id() == event.id).map(|(_, i)| *i);
-            if let Some(index) = index {
-                handler_on_key(index, event.state == HotKeyState::Pressed);
-            }
-        }));
-        Ok(Self { manager, bound, on_key, lone: None })
-    }
-
-    /// Replaces the registered hotkeys; returns the ones that could not be registered.
-    pub fn bind(&mut self, bindings: &[Binding]) -> Vec<String> {
-        self.unbind();
-        let mut bound = Vec::new();
-        let mut failed = Vec::new();
-        let mut lone = Vec::new();
-        for (index, binding) in bindings.iter().enumerate() {
-            // A key alone only for push-to-talk, even if settings.json gives one to another hotkey.
-            if [crate::hotkeys::PUSH_TO_TALK, crate::hotkeys::PUSH_TO_TALK_2].contains(&binding.id)
-                && let Some(key) = lone_key_of(&binding.text)
-            {
-                lone.push((key, index));
-                continue;
-            }
-            match parse(&binding.text) {
-                Some(hotkey) if self.manager.register(hotkey).is_ok() => bound.push((hotkey, index)),
-                _ => failed.push(binding.text.clone()),
-            }
-        }
-        *self.bound.lock().unwrap() = bound;
-        if !lone.is_empty() {
-            let texts: Vec<String> = lone.iter().map(|&(_, index)| bindings[index].text.clone()).collect();
-            match LoneListener::start(lone, self.on_key.clone()) {
-                Ok(listener) => self.lone = Some(listener),
-                Err(_) => failed.extend(texts),
-            }
-        }
-        failed
-    }
-
-    /// Registration happens in `bind`, which reports failures itself.
-    pub fn take_error(&self) -> Option<String> {
-        None
-    }
-
-    /// Every registered hotkey has its key (see `bind`).
-    pub fn take_unassigned(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    /// Releases every hotkey, so the combinations reach the focused window again.
-    pub fn unbind(&mut self) {
-        self.lone = None;
-        let bound = std::mem::take(&mut *self.bound.lock().unwrap());
-        let hotkeys: Vec<HotKey> = bound.iter().map(|(hotkey, _)| *hotkey).collect();
-        let _ = self.manager.unregister_all(&hotkeys);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use global_hotkey::hotkey::{self, Code, HotKey};
+
     use super::*;
+    use crate::hotkeys::{code, parse};
 
     #[test]
     #[ignore = "presses Left Shift and F24, run by hand: cargo test another_key_held_down_is_seen -- --ignored"]
@@ -478,7 +354,7 @@ mod tests {
         // Keys egui and keyboard-types name differently.
         assert_eq!(parse("Ctrl+Alt+Up"), Some(HotKey::new(Some(hotkey::Modifiers::CONTROL | hotkey::Modifiers::ALT), Code::ArrowUp)));
         for key in [Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Equals, Key::OpenBracket, Key::CloseBracket, Key::Backtick] {
-            assert!(supports(key), "{key:?}");
+            assert!(code(key).is_some(), "{key:?}");
         }
     }
 

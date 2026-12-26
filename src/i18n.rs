@@ -42,6 +42,26 @@ static CURRENT: AtomicU8 = AtomicU8::new(Language::Spanish as u8);
 #[cfg(test)]
 pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Holds that lock with the interface in a language, and puts Spanish back when the test ends.
+#[cfg(test)]
+pub struct TestLanguage(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl TestLanguage {
+    pub fn set(language: Language) -> Self {
+        let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set(language);
+        Self(lock)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestLanguage {
+    fn drop(&mut self) {
+        set(Language::Spanish);
+    }
+}
+
 impl Language {
     /// In the order Settings lists them.
     pub const ALL: [Self; 11] = [
@@ -343,10 +363,8 @@ mod tests {
 
     #[test]
     fn a_translated_format_fills_its_holes() {
-        let _language = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set(Language::German);
+        let _language = TestLanguage::set(Language::German);
         let text = tr!("Fotogramas perdidos {} ({:.1}%)", "Dropped frames {} ({:.1}%)", 12, 3.456);
-        set(Language::Spanish);
         assert_eq!(text, "Verlorene Frames 12 (3.5%)");
     }
 }

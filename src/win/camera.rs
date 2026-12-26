@@ -15,9 +15,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
 };
 use windows::Win32::Foundation::E_ACCESSDENIED;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-use windows::core::{GUID, Interface, PWSTR};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::core::Interface;
 
+use super::mf::{string_attribute, take_activates};
 use crate::camera::{CameraDevice, CameraFrame, CameraShared};
 use crate::i18n::tr;
 
@@ -25,7 +26,8 @@ use crate::i18n::tr;
 pub fn list_devices() -> Vec<CameraDevice> {
     let list = || {
         with_media_foundation(|| {
-            Ok(devices()?.iter().filter_map(|a| Some(CameraDevice { id: link(a)?, name: name(a)? })).collect())
+            let camera = |a: &IMFActivate| Some(CameraDevice { id: link(a)?, name: string_attribute(a, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)? });
+            Ok(devices()?.iter().filter_map(camera).collect())
         })
     };
     thread::spawn(list).join().ok().and_then(Result::ok).unwrap_or_default()
@@ -46,33 +48,12 @@ fn devices() -> windows::core::Result<Vec<IMFActivate>> {
         let mut array = std::ptr::null_mut();
         let mut count = 0;
         MFEnumDeviceSources(&attributes, &mut array, &mut count)?;
-        // With no camera the array may be null, which a slice must never be.
-        if array.is_null() {
-            return Ok(Vec::new());
-        }
-        let activates = std::slice::from_raw_parts_mut(array, count as usize).iter_mut().filter_map(Option::take).collect();
-        CoTaskMemFree(Some(array as *const _));
-        Ok(activates)
+        Ok(take_activates(array, count))
     }
-}
-
-fn string(activate: &IMFActivate, key: &GUID) -> Option<String> {
-    unsafe {
-        let mut value = PWSTR::null();
-        let mut len = 0;
-        activate.GetAllocatedString(key, &mut value, &mut len).ok()?;
-        let text = value.to_string().ok();
-        CoTaskMemFree(Some(value.0 as *const _));
-        text
-    }
-}
-
-fn name(activate: &IMFActivate) -> Option<String> {
-    string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
 }
 
 fn link(activate: &IMFActivate) -> Option<String> {
-    string(activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+    string_attribute(activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
 }
 
 /// The size of the reader's pictures and the distance between their rows (negative when the
@@ -318,6 +299,7 @@ mod tests {
     /// the advanced converter.
     fn advanced_rgb(yuv: [u8; 3], kept: bool) -> [u8; 3] {
         unsafe {
+            use windows::core::GUID;
             use windows::Win32::Media::MediaFoundation::*;
             use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
             let (width, height) = (64u32, 32u32);

@@ -13,8 +13,39 @@ pub mod sys;
 use crate::i18n::tr;
 
 /// Error for what the macOS version cannot do yet.
-fn not_yet() -> String {
+pub(crate) fn not_yet() -> String {
     tr!("todavía no disponible en macOS", "not available on macOS yet").to_owned()
+}
+
+/// A pixel buffer held across threads, for screenshots, webcams and the encoder.
+#[derive(Clone)]
+pub struct Picture(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
+// Pixel buffers may be read from any thread, and these are only read once made, with one
+// exception: `Composer::compose` sets the clean aperture on ScreenCaptureKit's own buffer and
+// removes it again after the transfer. That happens on the producer thread alone, and the
+// attachment is never read anywhere else (the encoder gets the composed copy).
+unsafe impl Send for Picture {}
+unsafe impl Sync for Picture {}
+
+/// The rows of `frame` (data, size, stride), while locked for reading.
+fn with_rows<T>(frame: &objc2_core_video::CVPixelBuffer, read: impl FnOnce(&[u8], (u32, u32), usize) -> T) -> Option<T> {
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
+    unsafe {
+        if CVPixelBufferLockBaseAddress(frame, CVPixelBufferLockFlags::ReadOnly) != 0 {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(frame) as *const u8;
+        let (width, height, stride) = (CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), CVPixelBufferGetBytesPerRow(frame));
+        let result = (!base.is_null() && stride >= width * 4 && height > 0).then(|| {
+            let data = std::slice::from_raw_parts(base, stride * (height - 1) + width * 4);
+            read(data, (width as u32, height as u32), stride)
+        });
+        CVPixelBufferUnlockBaseAddress(frame, CVPixelBufferLockFlags::ReadOnly);
+        result
+    }
 }
 
 /// The value of `key` in the attachments of a sample buffer's first sample.

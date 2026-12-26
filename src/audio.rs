@@ -589,10 +589,13 @@ mod tests {
 
     #[test]
     fn an_ended_input_leaves_both_meters_silent() {
-        for fails in [false, true] {
+        // Also one that ends before it delivers anything.
+        for (delivers, fails) in [(true, false), (true, true), (false, false)] {
             let input = Input::start_with(InputKind::Microphone, None, 1.0, None, move |shared| {
-                shared.deliver(vec![0.5, -0.75]);
-                assert_eq!(shared.stereo_peaks(), (0.5, 0.75));
+                if delivers {
+                    shared.deliver(vec![0.5, -0.75]);
+                    assert_eq!(shared.stereo_peaks(), (0.5, 0.75));
+                }
                 if fails { Err("device disconnected".into()) } else { Ok(()) }
             });
             wait_for(|| input.shared.error().is_some());
@@ -650,13 +653,6 @@ mod tests {
             assert!(input.shared.error().is_some());
             thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    #[test]
-    fn an_unexpected_clean_audio_exit_is_reported_for_retry() {
-        let input = Input::start_with(InputKind::Microphone, None, 1.0, None, |_| Ok(()));
-        wait_for(|| input.shared.error().is_some());
-        assert!(input.shared.error().is_some(), "Settings and the next recording would never retry this input");
     }
 
     #[test]

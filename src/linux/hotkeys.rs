@@ -26,11 +26,6 @@ pub fn supports(key: Key) -> bool {
     keysym(key).is_some()
 }
 
-/// The desktop's shortcuts always need a key besides the modifiers.
-pub fn alone(_key: Key) -> bool {
-    false
-}
-
 /// Only for keys alone, which Linux has not.
 pub fn other_key_down() -> bool {
     false
@@ -123,6 +118,19 @@ impl State {
         }
     }
 
+    fn new(on_key: impl Fn(usize, bool) + Send + Sync + 'static) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            enabled: AtomicBool::new(false),
+            ids: Mutex::new(Vec::new()),
+            on_key: Box::new(on_key),
+            session: Mutex::new(None),
+            error: Mutex::new(None),
+            unassigned: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
+        }
+    }
+
     /// Replaces the listeners of earlier bindings; the number of the new one.
     fn supersede(&self) -> u64 {
         let mut error = self.error.lock().unwrap();
@@ -166,18 +174,7 @@ impl GlobalHotkeys {
         if let Some(Err(e)) = super::within(super::PORTAL_WAIT, || pollster::block_on(Portal::new()).map(drop)) {
             return Err(error_text(e));
         }
-        Ok(Self {
-            state: Arc::new(State {
-                generation: AtomicU64::new(0),
-                enabled: AtomicBool::new(false),
-                ids: Mutex::new(Vec::new()),
-                on_key: Box::new(on_key),
-                session: Mutex::new(None),
-                error: Mutex::new(None),
-                unassigned: Mutex::new(Vec::new()),
-                waker: Mutex::new(None),
-            }),
-        })
+        Ok(Self { state: Arc::new(State::new(on_key)) })
     }
 
     /// Proposes the shortcuts to the desktop; returns those that cannot be expressed. The
@@ -365,18 +362,24 @@ fn take_current_session<T>(session: &Mutex<Option<T>>, current: &AtomicU64, gene
 mod tests {
     use super::*;
 
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_state(error: Option<&str>) -> State {
+        let state = State::new(|_, _| {});
+        state.generation.store(1, Ordering::Relaxed);
+        state.enabled.store(true, Ordering::Relaxed);
+        *state.error.lock().unwrap() = error.map(str::to_owned);
+        state
+    }
+
     #[test]
     fn rebinding_discards_the_previous_shortcut_error() {
-        let state = Arc::new(State {
-            generation: AtomicU64::new(1),
-            enabled: AtomicBool::new(true),
-            ids: Mutex::new(Vec::new()),
-            on_key: Box::new(|_, _| {}),
-            session: Mutex::new(None),
-            error: Mutex::new(Some("previous portal request failed".into())),
-            unassigned: Mutex::new(Vec::new()),
-            waker: Mutex::new(None),
-        });
+        let state = Arc::new(test_state(Some("previous portal request failed")));
         let mut hotkeys = GlobalHotkeys { state };
         // A previous answer can be waiting when Settings closes and binds the new choices.
         // No shortcuts means no portal or desktop is needed for this rebind.
@@ -467,22 +470,7 @@ mod tests {
 
     #[test]
     fn a_late_poll_cannot_replace_the_current_listeners_wake_up() {
-        struct Woken(AtomicBool);
-        impl std::task::Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let state = State {
-            generation: AtomicU64::new(1),
-            enabled: AtomicBool::new(true),
-            ids: Mutex::new(Vec::new()),
-            on_key: Box::new(|_, _| {}),
-            session: Mutex::new(None),
-            error: Mutex::new(None),
-            unassigned: Mutex::new(Vec::new()),
-            waker: Mutex::new(None),
-        };
+        let state = test_state(None);
         let old = Arc::new(Woken(AtomicBool::new(false)));
         let current = Arc::new(Woken(AtomicBool::new(false)));
         // The old poll passed its quick generation check, then was descheduled while
@@ -502,22 +490,7 @@ mod tests {
 
     #[test]
     fn a_replaced_listener_is_woken_at_once() {
-        struct Woken(AtomicBool);
-        impl std::task::Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let state = State {
-            generation: AtomicU64::new(1),
-            enabled: AtomicBool::new(true),
-            ids: Mutex::new(Vec::new()),
-            on_key: Box::new(|_, _| {}),
-            session: Mutex::new(None),
-            error: Mutex::new(None),
-            unassigned: Mutex::new(Vec::new()),
-            waker: Mutex::new(None),
-        };
+        let state = test_state(None);
         let woken = Arc::new(Woken(AtomicBool::new(false)));
         let waker = Waker::from(woken.clone());
         let mut cx = Context::from_waker(&waker);

@@ -1,7 +1,7 @@
 //! Screen and window capture with ScreenCaptureKit: BGRA frames in memory for the preview,
 //! screenshots and the encoder.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,18 +12,15 @@ use objc2::AllocAnyThread;
 use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{CFNumber, CFRetained, CFString, CFUUID, CGRect};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
-use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
-};
+use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA};
 use objc2_foundation::{NSActivityOptions, NSArray, NSObjectProtocol, NSProcessInfo, ns_string};
 use objc2_screen_capture_kit::{SCContentFilter, SCFrameStatus, SCStreamConfiguration, SCStreamFrameInfoStatus, SCStreamOutputType};
 
-use super::encoder::{Encoder, EncoderSettings, FrameRef, Outputs};
+use super::encoder::{Encoder, EncoderSettings, Outputs};
+use super::{Picture, with_rows};
 use super::sck::{self, Shared as Objc};
-use crate::capture::{AudioApp, PREVIEW_DEFAULT_WIDTH, PreviewFrame, RecordConfig, SessionOptions, Source, SourceId, bgra_to_rgba, downscale};
+use crate::capture::{AudioApp, RecordConfig, SessionOptions, Source, SourceId, bgra_to_rgba, downscale};
 use crate::i18n::tr;
-use crate::media::Clock;
 
 type Size = (u32, u32);
 
@@ -341,97 +338,12 @@ unsafe extern "C" {
     fn CFRelease(object: *const std::ffi::c_void);
 }
 
-/// A captured frame kept for screenshots: ScreenCaptureKit only sends frames when something
-/// changes.
-struct Frame(CFRetained<CVPixelBuffer>);
-// Pixel buffers may be read from any thread.
-unsafe impl Send for Frame {}
-
-/// The rows of `frame`, while locked for reading.
-fn with_rows<T>(frame: &CVPixelBuffer, read: impl FnOnce(FrameRef) -> T) -> Option<T> {
-    unsafe {
-        if CVPixelBufferLockBaseAddress(frame, CVPixelBufferLockFlags::ReadOnly) != 0 {
-            return None;
-        }
-        let base = CVPixelBufferGetBaseAddress(frame) as *const u8;
-        let (width, height, stride) = (CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), CVPixelBufferGetBytesPerRow(frame));
-        let result = (!base.is_null() && stride >= width * 4 && height > 0).then(|| {
-            let data = std::slice::from_raw_parts(base, stride * (height - 1) + width * 4);
-            read(FrameRef { data, size: (width as u32, height as u32), stride })
-        });
-        CVPixelBufferUnlockBaseAddress(frame, CVPixelBufferLockFlags::ReadOnly);
-        result
-    }
-}
-
 fn frame_size(frame: &CVPixelBuffer) -> Size {
     (CVPixelBufferGetWidth(frame) as u32, CVPixelBufferGetHeight(frame) as u32)
 }
 
 /// State shared between the capture, the audio mixer and the UI (as on the other platforms).
-pub struct Shared {
-    pub preview: Mutex<Option<PreviewFrame>>,
-    /// Width in screen pixels the preview is drawn at; frames are scaled down to it, not further.
-    pub preview_width: AtomicUsize,
-    /// Set while the window is not shown: nothing would draw the preview, so no preview pictures
-    /// are made.
-    pub preview_hidden: AtomicBool,
-    pub frames: AtomicU64,
-    /// Drives video and audio timestamps. A pause leaves it running: only the file leaves it out.
-    pub clock: Arc<Clock>,
-    /// Set once the encoder is running and the clock has started.
-    pub encoder_ready: Arc<AtomicBool>,
-    pub encoder: Mutex<Option<Encoder>>,
-    /// The recording file and replay buffer; they can be turned on before the encoder exists.
-    pub outputs: Arc<Mutex<Outputs>>,
-    /// Capture size and encoded size, known once the encoder exists.
-    pub sizes: Mutex<Option<(Size, Size)>>,
-    /// The size the recording was set up for, known once the encoder exists.
-    pub recorded_area: Mutex<Option<Size>>,
-    last_frame: Mutex<Option<Frame>>,
-    /// No preview picture was made of the newest frame: made later, as a still source sends no
-    /// other one.
-    preview_behind: AtomicBool,
-    finished: AtomicBool,
-    /// It ended because the user stopped it in macOS' own menu.
-    by_user: AtomicBool,
-    error: Mutex<Option<String>>,
-    repaint: Option<eframe::egui::Context>,
-}
-
-impl Shared {
-    fn new(repaint: Option<eframe::egui::Context>) -> Self {
-        Self {
-            preview: Mutex::new(None),
-            preview_width: AtomicUsize::new(PREVIEW_DEFAULT_WIDTH),
-            preview_hidden: AtomicBool::new(false),
-            frames: AtomicU64::new(0),
-            clock: Arc::new(Clock::new()),
-            encoder_ready: Arc::new(AtomicBool::new(false)),
-            encoder: Mutex::new(None),
-            outputs: Arc::default(),
-            sizes: Mutex::new(None),
-            recorded_area: Mutex::new(None),
-            last_frame: Mutex::new(None),
-            preview_behind: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-            by_user: AtomicBool::new(false),
-            error: Mutex::new(None),
-            repaint,
-        }
-    }
-
-    /// The capture ended, `error` saying why if it failed.
-    fn finish(&self, error: Option<String>) {
-        if let Some(e) = error {
-            self.error.lock().unwrap().get_or_insert(e);
-        }
-        self.finished.store(true, Ordering::Release);
-        if let Some(ctx) = &self.repaint {
-            ctx.request_repaint();
-        }
-    }
-}
+pub type Shared = crate::capture::Shared<Picture, Encoder, Outputs>;
 
 /// What is done with each frame.
 struct Handler {
@@ -450,7 +362,7 @@ impl Handler {
             return Ok(());
         }
         shared.frames.fetch_add(1, Ordering::Relaxed);
-        *shared.last_frame.lock().unwrap() = Some(Frame(unsafe { CFRetained::retain(frame.into()) }));
+        *shared.last_frame.lock().unwrap() = Some(Picture(unsafe { CFRetained::retain(frame.into()) }));
         if self.record.is_some() {
             self.ensure_encoder(size)?;
             // Handed over in GPU memory, not read here.
@@ -465,12 +377,12 @@ impl Handler {
     /// Makes a preview picture of the newest frame, if one is due. Only this reads the pixels.
     fn preview(&mut self, frame: &CVPixelBuffer) {
         let size = frame_size(frame);
-        let due = self.preview_due(size);
+        let due = self.shared.preview_due(self.preview_interval, &mut self.next_preview, self.fps, size);
         self.shared.preview_behind.store(due.is_none(), Ordering::Relaxed);
         let Some((pw, ph)) = due else { return };
-        with_rows(frame, |rows| {
-            let rgba = downscale(rows.data, (size.0 as usize, size.1 as usize), rows.stride, (pw as usize, ph as usize));
-            show_preview(&self.shared, (pw, ph), rgba);
+        with_rows(frame, |data, _, stride| {
+            let rgba = downscale(data, (size.0 as usize, size.1 as usize), stride, (pw as usize, ph as usize));
+            self.shared.show_preview((pw, ph), rgba);
         });
     }
 
@@ -513,29 +425,6 @@ impl Handler {
         *shared.encoder.lock().unwrap() = Some(encoder);
         Ok(())
     }
-
-    /// The size to make a preview picture of a `size` frame at, if one is due.
-    fn preview_due(&mut self, size: Size) -> Option<Size> {
-        let interval = self.preview_interval?;
-        if self.shared.preview_hidden.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.next_preview = Some(crate::capture::next_preview_deadline(Instant::now(), self.next_preview, interval, self.fps)?);
-        let (w, h) = (size.0 as usize, size.1 as usize);
-        let pw = self.shared.preview_width.load(Ordering::Relaxed).clamp(64.min(w), w);
-        Some((pw as u32, (h * pw / w).max(1) as u32))
-    }
-}
-
-/// Shows an RGBA preview picture of `size`.
-fn show_preview(shared: &Shared, (w, h): Size, rgba: Vec<u8>) {
-    let mut preview = shared.preview.lock().unwrap();
-    let seq = preview.as_ref().map_or(0, |p| p.seq + 1);
-    *preview = Some(PreviewFrame { size: [w as usize, h as usize], rgba, seq });
-    drop(preview);
-    if let Some(ctx) = &shared.repaint {
-        crate::capture::repaint_for_picture(ctx);
-    }
 }
 
 /// The picture of a screen sample, if it holds a new one (not an idle or blank frame).
@@ -573,11 +462,6 @@ impl Session {
         Ok(Self { shared, thread: Some(thread), stop })
     }
 
-    /// The capture ended: the source went away, or ScreenCaptureKit failed.
-    pub fn is_finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Acquire)
-    }
-
     /// Whether the user stopped it in macOS' own menu.
     pub fn stopped_by_user(&self) -> bool {
         self.shared.by_user.load(Ordering::Relaxed)
@@ -588,29 +472,15 @@ impl Session {
         self.shared.last_frame.lock().unwrap().as_ref().map(|f| frame_size(&f.0))
     }
 
-    /// The size the recording was set up for, once its encoder exists.
-    pub fn recorded_area(&self) -> Option<Size> {
-        *self.shared.recorded_area.lock().unwrap()
-    }
-
     /// The newest captured frame as RGBA pixels: (width, height, pixels).
     pub fn snapshot(&self) -> Result<(u32, u32, Vec<u8>), String> {
         let last = self.shared.last_frame.lock().unwrap();
         let none = || tr!("todavía no hay imagen de la fuente", "there is no image from the source yet").to_owned();
         let frame = last.as_ref().ok_or_else(none)?;
-        with_rows(&frame.0, |rows| (rows.size.0, rows.size.1, bgra_to_rgba(rows.data, rows.size.0 as usize, rows.size.1 as usize, rows.stride)))
-            .ok_or_else(none)
+        with_rows(&frame.0, |data, (w, h), stride| (w, h, bgra_to_rgba(data, w as usize, h as usize, stride))).ok_or_else(none)
     }
 
-    /// Stops capturing and hands back the encoder (if recording) so it can be finalized.
-    /// The error is whatever made the capture end, if anything.
-    pub fn stop(mut self) -> (Option<Encoder>, Option<String>) {
-        self.halt();
-        let error = self.shared.error.lock().unwrap().take();
-        (self.shared.encoder.lock().unwrap().take(), error)
-    }
-
-    fn halt(&mut self) {
+    pub(crate) fn halt(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();

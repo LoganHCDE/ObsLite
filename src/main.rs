@@ -14,6 +14,8 @@ mod mp4;
 mod hotkeys;
 mod tray;
 mod report;
+#[cfg(unix)]
+mod unix_sys;
 mod update;
 
 #[cfg(target_os = "linux")]

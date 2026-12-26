@@ -88,6 +88,12 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# Letter shapes, worked out once and then kept by egui: built small, they take 0.35 MB less.
+[profile.release.package]
+harfrust.opt-level = "s"
+read-fonts.opt-level = "s"
+skrifa.opt-level = "s"
+
 [build-dependencies]
 png = "0.18.1"
 winresource = "0.1.34"

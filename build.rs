@@ -64,25 +64,21 @@ fn shade(x: f32, y: f32) -> [f32; 4] {
     [0.0, 0.0, 0.0, 0.0]
 }
 
-/// Encodes RGBA images as an .ico: 32-bit BMP entries, and a PNG for 256 px, as Windows' own icons
-/// have it (uncompressed it was 270 KB of the program).
+/// The icon as an .ico with a PNG for each size (uncompressed they were 300 KB of the program).
 fn ico(sizes: &[u32]) -> Vec<u8> {
-    let entry = |size| if size >= 256 { png(size) } else { bmp_entry(size, &render(size)) };
-    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| entry(size)).collect();
+    let images: Vec<Vec<u8>> = sizes.iter().map(|&size| png(size)).collect();
     let mut out = Vec::new();
     out.extend_from_slice(&[0, 0, 1, 0]);
     out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * sizes.len() as u32;
     for (&size, data) in sizes.iter().zip(&images) {
-        let dim = if size >= 256 { 0 } else { size as u8 };
+        let dim = size as u8; // 256 is written as 0
         out.extend_from_slice(&[dim, dim, 0, 0, 1, 0, 32, 0]);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
         offset += data.len() as u32;
     }
-    for data in images {
-        out.extend_from_slice(&data);
-    }
+    out.extend(images.concat());
     out
 }
 
@@ -92,25 +88,6 @@ fn png(size: u32) -> Vec<u8> {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().unwrap().write_image_data(&render(size)).unwrap();
-    out
-}
-
-fn bmp_entry(size: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(size as i32).to_le_bytes());
-    out.extend_from_slice(&(size as i32 * 2).to_le_bytes()); // colour + mask
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&[0; 24]);
-    for y in (0..size).rev() {
-        for x in 0..size {
-            let i = ((y * size + x) * 4) as usize;
-            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
-        }
-    }
-    let mask_row = size.div_ceil(32) * 4;
-    out.resize(out.len() + (mask_row * size) as usize, 0);
     out
 }
 
@@ -201,21 +178,12 @@ fn bmp_rle8(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
     data.extend_from_slice(&[0, 1]); // end of picture
     let colours = palette.len() as u32;
     let offset = 14 + 40 + 4 * colours;
-    let mut out = Vec::new();
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(offset + data.len() as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&offset.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&8u16.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // BI_RLE8
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 8]); // pixels per metre: unspecified
-    out.extend_from_slice(&colours.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    let size = data.len() as u32;
+    let mut out = b"BM".to_vec();
+    // The file's header, then the picture's: one plane, 8 bits a pixel, BI_RLE8, no pixels per metre.
+    for n in [offset + size, 0, offset, 40, width, height, 1 | 8 << 16, 1, size, 0, 0, colours, 0] {
+        out.extend_from_slice(&n.to_le_bytes());
+    }
     for c in &palette {
         out.extend_from_slice(&[c[2], c[1], c[0], 0]);
     }

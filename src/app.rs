@@ -20,6 +20,7 @@ use crate::audio::{self, Device, Input, InputKind, METER_FLOOR, METER_FRAME, Mix
 use crate::camera::{self, Camera, CameraConfig, CameraDevice, CameraFrame, PixelRect, Place};
 use crate::capture::{self, RecordConfig, Session, SessionOptions, Source, SourceId};
 use crate::platform::encoder::{Encoder, Outputs, PendingFile};
+use crate::platform::sys::open_url;
 use crate::config::{Config, HOTKEY_ACTIONS, Hotkeys, MAX_VOLUME, Quality, Region, Resolution, SECONDS_MOVE_UP, WindowPlace};
 use crate::hotkeys::{self, Binding, GlobalHotkeys};
 use crate::i18n::{self, Language, tr};
@@ -163,13 +164,10 @@ fn hotkey_action(bound: Action, down: bool) -> Option<Action> {
 enum RecState {
     Idle,
     /// Capturing and encoding, for a recording, the replay buffer or both.
-    Active { session: Session, mixer: Option<Mixer>, recording: Option<Recording>, replay: bool },
+    Active { session: Session, mixer: Option<Mixer>, recording: bool, replay: bool },
     /// The last output was stopped and the recording is being written out.
     Saving(Receiver<Result<PathBuf, String>>),
 }
-
-/// A recording in progress (the session may also be running for the replay buffer).
-struct Recording;
 
 /// Updating this copy with the new release's installer (Windows, installed copies only).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -476,29 +474,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
-        // In the background: otherwise the first recording would start more than a second late.
-        #[cfg(windows)]
-        crate::platform::encoder::list_hardware_encoders_early();
-        apply_theme(&cc.egui_ctx);
-        let font_warning = apply_language(&cc.egui_ctx, config.language, crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
-        let actions = Arc::new(Mutex::new(Vec::new()));
-        let bound_actions: Arc<Mutex<Vec<Action>>> = Arc::default();
-        let on_key = {
-            let (actions, bound, ctx) = (actions.clone(), bound_actions.clone(), cc.egui_ctx.clone());
-            move |index: usize, down: bool| {
-                if let Some(action) = bound.lock().unwrap().get(index).and_then(|&bound| hotkey_action(bound, down)) {
-                    actions.lock().unwrap().push(action);
-                    ctx.request_repaint();
-                }
-            }
-        };
-        let (hotkeys, hotkey_error) = match GlobalHotkeys::new(on_key) {
-            Ok(hotkeys) => (Some(hotkeys), None),
-            Err(e) => (None, Some(e)),
-        };
-
-        let mut app = Self {
+    /// Nothing open or running yet.
+    fn idle(ctx: egui::Context, config: Config) -> Self {
+        Self {
             system: None,
             mic: None,
             app_audio: None,
@@ -528,7 +506,7 @@ impl App {
             meter_peak_hold: [[0.0; 2]; 3],
             meter_last: Instant::now(),
             meters_shown: true,
-            ctx: cc.egui_ctx.clone(),
+            ctx,
             last_drawn: Instant::now(),
             texture: None,
             texture_seq: None,
@@ -559,26 +537,26 @@ impl App {
             status: None,
             errors: Errors::default(),
             last_session: None,
-            renderer: renderer(cc),
+            renderer: None,
             diagnostics: None,
             title: "Tinycorder".to_owned(),
             settings: None,
             cpu: CpuMeter { last: None, percent: 0.0 },
             disk: DiskMeter::default(),
-            actions,
-            hotkeys,
+            actions: Arc::default(),
+            hotkeys: None,
             hotkeys_bound: false,
-            bound_actions,
+            bound_actions: Arc::default(),
             push_to_talk: false,
             talk_keyless: false,
             talking: [false; 2],
             talk_bindings: Vec::new(),
-            native_window: crate::platform::sys::window_handle(cc),
+            native_window: None,
             #[cfg(windows)]
             screen: None,
             window_place: None,
             tray: None,
-            tray_commands: Arc::new(Mutex::new(Vec::new())),
+            tray_commands: Arc::default(),
             hidden: false,
             closed_to_tray: false,
             quitting: false,
@@ -594,7 +572,36 @@ impl App {
             folder_error: None,
             starting: None,
             named: Arc::default(),
+        }
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+        // In the background: otherwise the first recording would start more than a second late.
+        #[cfg(windows)]
+        crate::platform::encoder::list_hardware_encoders_early();
+        apply_theme(&cc.egui_ctx);
+        let font_warning = apply_language(&cc.egui_ctx, config.language, crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let bound_actions: Arc<Mutex<Vec<Action>>> = Arc::default();
+        let on_key = {
+            let (actions, bound, ctx) = (actions.clone(), bound_actions.clone(), cc.egui_ctx.clone());
+            move |index: usize, down: bool| {
+                if let Some(action) = bound.lock().unwrap().get(index).and_then(|&bound| hotkey_action(bound, down)) {
+                    actions.lock().unwrap().push(action);
+                    ctx.request_repaint();
+                }
+            }
         };
+        let (hotkeys, hotkey_error) = match GlobalHotkeys::new(on_key) {
+            Ok(hotkeys) => (Some(hotkeys), None),
+            Err(e) => (None, Some(e)),
+        };
+
+        // After the hotkeys, which can take seconds on Linux: its clocks start here.
+        let mut app = Self::idle(cc.egui_ctx.clone(), config);
+        (app.actions, app.bound_actions, app.hotkeys) = (actions, bound_actions, hotkeys);
+        app.renderer = renderer(cc);
+        app.native_window = crate::platform::sys::window_handle(cc);
         if let Some(warning) = font_warning {
             app.set_status(warning, None, true);
         }
@@ -642,7 +649,7 @@ impl App {
         if let Some(e) = hotkey_error {
             app.set_status(tr!("Atajos globales no disponibles: {}", "Global hotkeys unavailable: {}", e), None, true);
         }
-        if let Some(e) = app.config.unreadable().map(str::to_owned) {
+        if let Some(e) = app.config.unreadable.clone() {
             app.set_status(tr!("No se pudieron leer los ajustes: {}. Se usan los predeterminados hasta reiniciar Tinycorder.", "Could not read the settings: {}. The defaults are used until Tinycorder restarts.", e), None, true);
         }
         // Another Tinycorder may still be writing that recording.
@@ -698,7 +705,7 @@ impl App {
     }
 
     fn is_recording(&self) -> bool {
-        matches!(self.rec, RecState::Active { recording: Some(_), .. })
+        matches!(self.rec, RecState::Active { recording: true, .. })
     }
 
     fn is_replaying(&self) -> bool {
@@ -1207,14 +1214,10 @@ impl App {
         match action {
             // The buttons are off meanwhile; a hotkey or the tray must not be left without an answer.
             Action::ToggleRecording | Action::ToggleReplay if matches!(self.rec, RecState::Saving(_)) => self.wait_until_saved(),
-            Action::ToggleRecording => match self.rec {
-                RecState::Active { recording: Some(_), .. } => self.stop_recording(ctx),
-                _ => self.start_recording(ctx),
-            },
-            Action::ToggleReplay => match self.rec {
-                RecState::Active { replay: true, .. } => self.stop_replay(ctx),
-                _ => self.start_replay(ctx),
-            },
+            Action::ToggleRecording if self.is_recording() => self.stop_recording(ctx),
+            Action::ToggleRecording => self.start_recording(ctx),
+            Action::ToggleReplay if self.is_replaying() => self.stop_replay(ctx),
+            Action::ToggleReplay => self.start_replay(ctx),
             Action::SaveReplay => self.save_replay(ctx),
             Action::TogglePause => {
                 if self.is_live()
@@ -1313,13 +1316,9 @@ impl App {
         if let Some(problem) = self.output_dir_problem() {
             return self.set_status(problem, None, true);
         }
-        let (tx, rx) = mpsc::channel();
-        let (file, ctx2) = (self.new_file(None, "mp4"), ctx.clone());
+        let file = self.new_file(None, "mp4");
         let dir = file.dir.clone();
-        thread::spawn(move || {
-            let _ = tx.send(file.place());
-            ctx2.request_repaint();
-        });
+        let rx = in_background(ctx, move || file.place());
         match rx.recv_timeout(READY) {
             Ok(file) => self.record_into(ctx, file),
             Err(_) => {
@@ -1384,7 +1383,7 @@ impl App {
         }
         let RecState::Active { session, recording, .. } = &mut self.rec else { return };
         session.shared.outputs.lock().unwrap().start_file(path.clone());
-        *recording = Some(Recording);
+        *recording = true;
         self.status = None;
         // Saved now, so the next start can repair the file if Tinycorder stops while writing it.
         self.config.recording_started(path);
@@ -1513,11 +1512,8 @@ impl App {
             self.refresh_devices();
         }
         let mic_device = connected(&self.config.mic_device, &self.mic_devices);
-        let (system_stale, mic_stale) = (
-            input_failed(&self.system) || on_other_device(&self.system, self.system_device()),
-            input_failed(&self.mic) || on_other_device(&self.mic, mic_device),
-        );
-        if system_stale {
+        let mic_stale = input_failed(&self.mic) || on_other_device(&self.mic, mic_device);
+        if input_failed(&self.system) || on_other_device(&self.system, self.system_device()) {
             self.restart_input(InputKind::System);
         }
         if mic_stale {
@@ -1589,19 +1585,16 @@ impl App {
                 }
             }));
         }
-        self.rec = RecState::Active { session, mixer, recording: None, replay: false };
+        self.rec = RecState::Active { session, mixer, recording: false, replay: false };
         true
     }
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
-        let RecState::Active { session, recording, replay, .. } = &mut self.rec else { return };
-        if recording.is_none() {
-            return;
-        }
+        let RecState::Active { session, recording: recording @ true, replay, .. } = &mut self.rec else { return };
         if !*replay {
             return self.stop_session(ctx, StopReason::User);
         }
-        *recording = None;
+        *recording = false;
         // The replay buffer keeps the session going: only the file ends.
         let file = session.shared.outputs.lock().unwrap().take_file();
         self.set_status(tr!("Guardando grabación…", "Saving recording…"), None, false);
@@ -1615,7 +1608,7 @@ impl App {
     fn stop_replay(&mut self, ctx: &egui::Context) {
         let RecState::Active { session, recording, replay, .. } = &mut self.rec else { return };
         *replay = false;
-        if recording.is_none() {
+        if !*recording {
             return self.stop_session(ctx, StopReason::User);
         }
         session.shared.outputs.lock().unwrap().set_replay(None);
@@ -1638,10 +1631,10 @@ impl App {
         let (encoder, stop_error) = session.stop();
         let ended = Some(self.errors.open_for());
         self.last_session = Some(SessionReport { ended, by_itself, ..self.session_report(&shared, encoder.as_ref()) });
-        let mut reason = stop_message(&why, stop_error.as_deref(), recording.is_some());
+        let mut reason = stop_message(&why, stop_error.as_deref(), recording);
         if replay && !matches!(why, StopReason::User) && outputs.lock().unwrap().replay().is_ok() {
             self.kept_replay = Some(KeptReplay { outputs, saved: Arc::default() });
-            if recording.is_none() {
+            if !recording {
                 let still = tr!("Aún puedes guardar la repetición.", "You can still save the replay.");
                 reason = reason.map(|reason| format!("{reason} {still}"));
             }
@@ -1653,7 +1646,7 @@ impl App {
             (self.selected, self.texture) = (None, None);
         }
         self.capture_error = stop_error.clone().filter(|_| matches!(why, StopReason::Ended));
-        if recording.is_none() {
+        if !recording {
             // Only the replay buffer: nothing to write; let the encoder wind down elsewhere.
             if let Some(encoder) = encoder {
                 thread::spawn(move || encoder.finish().map(PendingFile::finish));
@@ -1664,18 +1657,11 @@ impl App {
             }
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let ctx2 = ctx.clone();
         // Finalizing the MP4 can take a moment; keep the UI responsive.
-        thread::spawn(move || {
-            let result = match encoder.map(Encoder::finish) {
-                Some(Some(file)) => file.finish(),
-                _ => Err(stop_error.unwrap_or_else(|| tr!("no se capturó ningún fotograma", "no frames were captured").into())),
-            };
-            let _ = tx.send(result);
-            ctx2.request_repaint();
-        });
-        self.rec = RecState::Saving(rx);
+        self.rec = RecState::Saving(in_background(ctx, move || match encoder.map(Encoder::finish) {
+            Some(Some(file)) => file.finish(),
+            _ => Err(stop_error.unwrap_or_else(|| tr!("no se capturó ningún fotograma", "no frames were captured").into())),
+        }));
         self.set_status(reason.unwrap_or_else(|| tr!("Guardando grabación…", "Saving recording…").into()), None, false);
     }
 
@@ -1822,13 +1808,7 @@ impl App {
             check.manual |= manual;
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(update::newer_release());
-            ctx.request_repaint();
-        });
-        self.update_check = Some(UpdateCheck { result: rx, manual });
+        self.update_check = Some(UpdateCheck { result: in_background(ctx, update::newer_release), manual });
     }
 
     /// Takes a listing of sources and applications that finished since the last frame. The
@@ -2080,7 +2060,7 @@ impl App {
                 drop(outputs);
                 return self.stop_session(ctx, StopReason::EncoderFailed(e));
             }
-            if recording.is_some() && outputs.failed() {
+            if *recording && outputs.failed() {
                 drop(outputs);
                 return self.stop_recording(ctx);
             }
@@ -2146,8 +2126,7 @@ impl App {
         self.camera_ended();
         self.audio_ended();
         self.cpu.update();
-        let recording = matches!(self.rec, RecState::Active { recording: Some(_), .. });
-        self.disk.update(recording.then_some(self.config.output_dir.as_path()));
+        self.disk.update(self.is_recording().then_some(self.config.output_dir.as_path()));
         if let Some(problem) = self.folder_error.as_ref().and_then(|error| error.try_recv().ok()) {
             self.set_status(problem, None, true);
         }
@@ -2448,11 +2427,7 @@ impl App {
             let stretch = self.stretch_applies(session, source);
             (source, stretch)
         };
-        let preview_source = if stretch {
-            source.map(|s| crate::config::canvas_size(true, s))
-        } else {
-            source
-        };
+        let preview_source = source.map(|s| if stretch { crate::config::canvas_size(true, s) } else { s });
         let mut screenshot = false;
         response.context_menu(|ui| {
             if ui.button(tr!("Hacer captura de pantalla", "Take Screenshot")).clicked() {
@@ -2502,14 +2477,7 @@ impl App {
                 let button = Button::new(text).fill(PRIMARY).min_size(vec2(170.0, 38.0));
                 let place = Rect::from_center_size(canvas.center(), vec2(canvas.width().min(400.0), 38.0));
                 let mut area = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Center)));
-                let (add, menu) = egui::containers::menu::MenuButton::from_button(button).ui(&mut area, |ui| self.add_source_menu(ui));
-                if add.clicked() {
-                    self.refresh_add_menu();
-                }
-                if let Some(choice) = menu.and_then(|m| m.inner) {
-                    self.add_source(ui.ctx(), choice);
-                }
-                return;
+                return self.add_menu_button(&mut area, button);
             }
             None => {}
         }
@@ -2727,11 +2695,18 @@ impl App {
         chosen
     }
 
-    /// Windows come and go; the + menu lists them again each time it opens.
-    fn refresh_add_menu(&mut self) {
-        self.refresh_source_list();
-        self.cameras = camera::list_devices();
-        self.audio_apps = capture::list_audio_apps();
+    /// Shows `button`, which opens the + menu, and adds what is chosen there.
+    fn add_menu_button(&mut self, ui: &mut egui::Ui, button: Button) {
+        let (add, menu) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| self.add_source_menu(ui));
+        // Windows come and go; the + menu lists them again each time it opens.
+        if add.clicked() {
+            self.refresh_source_list();
+            self.cameras = camera::list_devices();
+            self.audio_apps = capture::list_audio_apps();
+        }
+        if let Some(choice) = menu.and_then(|m| m.inner) {
+            self.add_source(ui.ctx(), choice);
+        }
     }
 
     fn add_source(&mut self, ctx: &egui::Context, choice: AddChoice) {
@@ -2754,14 +2729,7 @@ impl App {
         ui.add_enabled_ui(!matches!(self.rec, RecState::Active { .. }), |ui| {
             let text = RichText::new(format!("+  {}", tr!("Añadir fuente", "Add Source"))).size(12.5).color(LINK);
             let button = Button::new(text).fill(Color32::TRANSPARENT).min_size(vec2(0.0, 22.0));
-            let (add, menu) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| self.add_source_menu(ui));
-            if add.clicked() {
-                self.refresh_add_menu();
-            }
-            if let Some(choice) = menu.and_then(|m| m.inner) {
-                self.add_source(ui.ctx(), choice);
-                ui.close();
-            }
+            self.add_menu_button(ui, button);
         });
     }
 
@@ -3029,7 +2997,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let hint = hotkey_hint(&self.config.hotkeys.record, &self.config.hotkeys.second.record);
         ui.horizontal(|ui| match &self.rec {
-            RecState::Idle | RecState::Active { recording: None, .. } => {
+            RecState::Idle | RecState::Active { recording: false, .. } => {
                 let start = main_button(ui, Icon::Record, tr!("Iniciar Grabación", "Start Recording"), PRIMARY, vec2(full, HEIGHT));
                 if start.on_hover_text(hint).clicked() {
                     self.handle(&ctx, Action::ToggleRecording);
@@ -3161,28 +3129,20 @@ impl App {
 
     /// How much has been recorded and whether it is paused, once the encoder has started.
     fn recorded(&self) -> Option<(Duration, bool)> {
-        let (Some(session), RecState::Active { recording: Some(_), .. }) = (self.active_session(), &self.rec) else { return None };
-        if !session.shared.encoder_ready.load(Ordering::Acquire) {
-            return None;
-        }
+        let session = self.active_session().filter(|_| self.is_live())?;
         let outputs = session.shared.outputs.lock().unwrap();
         Some((outputs.recorded(), outputs.file_paused()))
     }
 
     /// The recording's length while the timer is counting it: recording, started and not paused.
     fn timer(&self) -> Option<Duration> {
-        let (Some(session), RecState::Active { recording: Some(_), .. }) = (self.active_session(), &self.rec) else { return None };
-        if !session.shared.encoder_ready.load(Ordering::Acquire) {
-            return None;
-        }
-        let outputs = session.shared.outputs.lock().unwrap();
-        (!outputs.file_paused()).then(|| outputs.recorded())
+        self.recorded().filter(|(_, paused)| !paused).map(|(time, _)| time)
     }
 
     /// The file being recorded: its size, the space left for it, and whether frames are lost. How long
     /// it is shows in the Stop button.
     fn recording_indicator(&self, ui: &mut egui::Ui) {
-        let (Some(session), RecState::Active { recording: Some(_), .. }) = (self.active_session(), &self.rec) else { return };
+        let Some(session) = self.active_session().filter(|_| self.is_recording()) else { return };
         let shared = &session.shared;
         if !shared.encoder_ready.load(Ordering::Acquire) {
             // Hardware encoder start-up takes 0.2–1 s (more when cold); nothing is recorded yet.
@@ -3299,17 +3259,12 @@ impl App {
         if response.should_close() && decision.is_none() && !capturing {
             decision = Some(false);
         }
-        match decision {
-            Some(true) => {
-                let draft = self.settings.take().expect("dialog is open").draft;
+        if let Some(ok) = decision {
+            let draft = self.settings.take().expect("dialog is open").draft;
+            if ok {
                 self.apply_settings(draft);
-                self.sync_hotkeys();
             }
-            Some(false) => {
-                self.settings = None;
-                self.sync_hotkeys();
-            }
-            None => {}
+            self.sync_hotkeys();
         }
     }
 
@@ -3570,13 +3525,7 @@ impl App {
         }
         #[cfg(windows)]
         if let Some(installer) = start {
-            let (tx, rx) = mpsc::channel();
-            let ctx = ctx.clone();
-            thread::spawn(move || {
-                let _ = tx.send(update::download(&installer));
-                ctx.request_repaint();
-            });
-            self.updating = Updating::Downloading(rx);
+            self.updating = Updating::Downloading(in_background(ctx, move || update::download(&installer)));
         }
         #[cfg(not(windows))]
         let _ = start;
@@ -3596,11 +3545,6 @@ fn renderer(cc: &eframe::CreationContext<'_>) -> Option<String> {
     // OpenGL ES says so itself.
     let api = if version.starts_with("OpenGL") { "" } else { "OpenGL " };
     Some(format!("{card}, {api}{version}"))
-}
-
-/// Opens a web page in the default browser.
-fn open_url(url: &str) {
-    crate::platform::sys::open_url(url);
 }
 
 fn file_dialog(frame: &eframe::Frame) -> rfd::FileDialog {
@@ -3936,6 +3880,17 @@ fn screenshot_saved(path: PathBuf, copied: Option<Result<(), String>>) -> Status
 
 fn failed(text: String) -> Status {
     Status { text, file: None, error: true }
+}
+
+/// Runs `job` on another thread, and draws the window again once its result is there.
+fn in_background<T: Send + 'static>(ctx: &egui::Context, job: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = tx.send(job());
+        ctx.request_repaint();
+    });
+    rx
 }
 
 /// Never leaves the MP4 half-written when the app closes mid-recording or mid-save. Returns the
@@ -4646,24 +4601,17 @@ fn meter(ui: &mut egui::Ui, db: [f32; 2], peak_db: [f32; 2], muted: bool, number
     let bars_bottom = bars_top + bar_h * 2.0 + gap;
     let painter = ui.painter();
     let x_of = |db: f32| rect.left() + width * ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let zones = if muted {
-        [
-            (-60.0, -20.0, GREY4, GREY1),
-            (-20.0, -9.0, GREY4, GREY1),
-            (-9.0, 0.0, GREY4, GREY1),
-        ]
-    } else {
-        [
-            (-60.0, -20.0, GREEN_DIM, GREEN),
-            (-20.0, -9.0, YELLOW_DIM, YELLOW),
-            (-9.0, 0.0, RED_DIM, RED),
-        ]
-    };
+    let zones = [
+        (-60.0, -20.0, GREEN_DIM, GREEN),
+        (-20.0, -9.0, YELLOW_DIM, YELLOW),
+        (-9.0, 0.0, RED_DIM, RED),
+    ];
     for ch in 0..2 {
         let y0 = bars_top + ch as f32 * (bar_h + gap);
         let bar = Rect::from_min_size(pos2(rect.left(), y0), vec2(width, bar_h));
         let level = x_of(db[ch]);
         for (from, to, dim, lit) in zones {
+            let (dim, lit) = if muted { (GREY4, GREY1) } else { (dim, lit) };
             let zone = Rect::from_x_y_ranges(x_of(from)..=x_of(to), bar.y_range());
             // The bar's two ends are round.
             let left = if from == -60.0 { 2 } else { 0 };
@@ -5043,14 +4991,8 @@ fn fit(ui: &egui::Ui, wanted: f32, then: f32) -> f32 {
 fn device_combo(ui: &mut egui::Ui, id: &str, row: RowName, enabled: &mut bool, device: &mut Option<String>, devices: &[Device]) {
     let default = tr!("(Por defecto)", "Default");
     let disabled = tr!("Deshabilitado", "Disabled");
-    let current = if !*enabled {
-        disabled.to_owned()
-    } else {
-        device
-            .as_ref()
-            .and_then(|id| devices.iter().find(|d| &d.id == id))
-            .map_or(default.to_owned(), |d| d.name.clone())
-    };
+    let chosen = device.as_ref().and_then(|id| devices.iter().find(|d| &d.id == id));
+    let current = if *enabled { chosen.map_or(default, |d| d.name.as_str()) } else { disabled };
     let combo = ComboBox::from_id_salt(id).width(fit(ui, 270.0, 0.0)).truncate().selected_text(current).show_ui(ui, |ui| {
         if ui.selectable_label(*enabled && device.is_none(), default).clicked() {
             (*enabled, *device) = (true, None);
@@ -5583,10 +5525,10 @@ fn stop_message(why: &StopReason, capture_error: Option<&str>, recording: bool) 
 mod tests {
 
     use super::*;
-    use crate::config::Unfinished;
+    use crate::config::{TestDir, Unfinished};
 
     /// The interface language is global; tests that depend on it take this lock.
-    use crate::i18n::TEST_LOCK as LANGUAGE;
+    use crate::i18n::{TEST_LOCK as LANGUAGE, TestLanguage};
 
     /// With the program's own font: without one, egui draws boxes of another width.
     fn test_context() -> egui::Context {
@@ -5596,106 +5538,52 @@ mod tests {
     }
 
     fn test_app() -> App {
-        let mut app = App {
-            config: Config::default(),
-            sources: Vec::new(),
-            selected: None,
-            system_devices: Vec::new(),
-            mic_devices: Vec::new(),
-            preview: None,
-            rec: RecState::Idle,
-            system: None,
-            mic: None,
-            app_audio: None,
-            audio_apps: Vec::new(),
-            cameras: Vec::new(),
-            camera: None,
-            camera_texture: None,
-            camera_seq: None,
-            camera_due: Instant::now(),
-            saved_settings: String::new(),
-            settings_checked: Instant::now(),
-            settings_error: None,
-            camera_ended_shown: false,
-            audio_ended_shown: [false; 3],
-            kept_replay: None,
-            capture_error: None,
-            meters: [0.0; 3],
-            meter_db: [[-60.0; 2]; 3],
-            meter_peak_db: [[-60.0; 2]; 3],
-            meter_peak_hold: [[0.0; 2]; 3],
-            meter_last: Instant::now(),
-            meters_shown: true,
-            ctx: test_context(),
-            last_drawn: Instant::now(),
-            texture: None,
-            texture_seq: None,
-            window_gone: None,
-            #[cfg(target_os = "macos")]
-            display_back: None,
-            preview_after_saving: false,
-            source_lost_said: None,
-            #[cfg(not(target_os = "linux"))]
-            display_gone: None,
-            #[cfg(not(target_os = "linux"))]
-            display_id: None,
-            #[cfg(not(target_os = "linux"))]
-            window_owner: None,
-            #[cfg(target_os = "macos")]
-            listing: 0,
-            #[cfg(target_os = "macos")]
-            pick_pending: false,
-            #[cfg(target_os = "macos")]
-            list_again: (None, 3),
-            display_retried: None,
-            picking_region: false,
-            picking_vertical: false,
-            preview_was_off: false,
-            resting: false,
-            region_drag: None,
-            camera_drag: None,
-            status: None,
-            errors: Errors::default(),
-            last_session: None,
-            renderer: None,
-            diagnostics: None,
-            title: "Tinycorder".to_owned(),
-            settings: None,
-            cpu: CpuMeter { last: None, percent: 0.0 },
-            disk: DiskMeter::default(),
-            actions: Arc::new(Mutex::new(Vec::new())),
-            hotkeys: None,
-            hotkeys_bound: false,
-            bound_actions: Arc::default(),
-            push_to_talk: false,
-            talk_keyless: false,
-            talking: [false; 2],
-            talk_bindings: Vec::new(),
-            native_window: None,
-            #[cfg(windows)]
-            screen: None,
-            window_place: None,
-            tray: None,
-            tray_commands: Arc::new(Mutex::new(Vec::new())),
-            hidden: false,
-            closed_to_tray: false,
-            quitting: false,
-            update: None,
-            update_check: None,
-            update_dialog: false,
-            updating: Updating::No,
-            exit_dialog: false,
-            exit_confirmed: false,
-            to_repair: VecDeque::new(),
-            repairing: None,
-            jobs: Vec::new(),
-            folder_error: None,
-            starting: None,
-            named: Arc::default(),
-        };
+        let mut app = App::idle(test_context(), Config::default());
         // Tests leave the clipboard of whoever runs them alone.
         app.config.copy_screenshots = false;
         app
+    }
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// One pass of `draw` in a window of `size`, with `events` as input.
+    fn pass(ctx: &egui::Context, size: Vec2, events: Vec<egui::Event>, draw: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, draw);
+        output.textures_delta.clear(); // no renderer
+        output
+    }
+
+    /// One pass of a preview 960 points wide of a 1920×1080 source.
+    fn preview_pass(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+        pass(ctx, canvas.size(), events, |ui| {
+            let response = ui.allocate_rect(canvas, app.preview_sense());
+            let painter = ui.painter().clone();
+            if app.picking_region {
+                app.pick_region(ui, &response, &painter, canvas, (1920, 1080));
+            }
+        });
+    }
+
+    /// What another thread has answered already.
+    fn answered<T>(answer: T) -> Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        tx.send(answer).unwrap();
+        rx
+    }
+
+    /// A session with nothing to capture: no such window.
+    #[cfg(not(target_os = "linux"))]
+    fn nothing_captured(recording: bool, replay: bool) -> RecState {
+        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
+        RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording, replay }
     }
 
     #[test]
@@ -5727,17 +5615,7 @@ mod tests {
         let ctx = test_context();
         let mut app = test_app();
         app.picking_region = true;
-        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
-        let mut frame = |events| {
-            let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| {
-                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-                let painter = ui.painter().clone();
-                app.pick_region(ui, &response, &painter, canvas, (1920, 1080));
-            });
-            output.textures_delta.clear();
-        };
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut frame = |events| preview_pass(&ctx, &mut app, events);
         let start = pos2(100.0, 100.0);
         frame(vec![]);
         frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
@@ -5785,19 +5663,7 @@ mod tests {
         let ctx = test_context();
         let mut app = test_app();
         (app.picking_region, app.picking_vertical) = (true, true);
-        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
-        let mut frame = |events| {
-            let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| {
-                let response = ui.allocate_rect(canvas, Sense::click_and_drag());
-                let painter = ui.painter().clone();
-                if app.picking_region {
-                    app.pick_region(ui, &response, &painter, canvas, (1920, 1080));
-                }
-            });
-            output.textures_delta.clear();
-        };
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut frame = |events| preview_pass(&ctx, &mut app, events);
         let at = pos2(300.0, 100.0);
         frame(vec![]);
         frame(vec![egui::Event::PointerMoved(at)]);
@@ -5811,19 +5677,10 @@ mod tests {
     fn the_keyboard_places_the_vertical_region_and_otherwise_skips_the_preview() {
         let ctx = test_context();
         let mut app = test_app();
-        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
-        let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         for picking in [false, true] {
             (app.picking_region, app.picking_vertical) = (picking, picking);
-            for events in [vec![], vec![press(egui::Key::Tab)], vec![press(egui::Key::Enter)]] {
-                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() }, |ui| {
-                    let response = ui.allocate_rect(canvas, app.preview_sense());
-                    let painter = ui.painter().clone();
-                    if app.picking_region {
-                        app.pick_region(ui, &response, &painter, canvas, (1920, 1080));
-                    }
-                });
-                output.textures_delta.clear();
+            for events in [vec![], vec![key(egui::Key::Tab, true)], vec![key(egui::Key::Enter, true)]] {
+                preview_pass(&ctx, &mut app, events);
             }
             assert_eq!(app.config.region.is_some(), picking);
             assert_eq!(ctx.memory(|m| m.focused()).is_some(), picking);
@@ -5833,17 +5690,16 @@ mod tests {
 
     #[test]
     fn exit_waits_for_the_screenshot_being_written() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-shot-{}", std::process::id()));
+        let dir = TestDir::new("shot");
         let mut app = test_app();
-        app.config.output_dir = dir.clone();
+        app.config.output_dir = dir.0.clone();
         app.save_screenshot(&test_context(), 2, 2, vec![255; 2 * 2 * 4]);
         // Exiting right after taking a screenshot left a PNG cut short: the thread writing it
         // was not one exit waits for.
         assert_eq!(app.jobs.len(), 1, "not a job exit waits for");
         let status = app.jobs.pop().unwrap().join().unwrap();
-        let png = std::fs::read_dir(&dir).unwrap().next().expect("a screenshot").unwrap().path();
+        let png = std::fs::read_dir(&dir.0).unwrap().next().expect("a screenshot").unwrap().path();
         let decoded = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap())).read_info();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(!status.error, "{}", status.text);
         assert_eq!(status.file.as_deref(), Some(png.as_path()));
         assert_eq!(decoded.unwrap().info().width, 2);
@@ -5862,10 +5718,10 @@ mod tests {
     #[test]
     fn the_window_does_not_wait_for_a_folder_that_does_not_answer() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tinycorder-slow-{}", std::process::id()));
+        let dir = TestDir::new("slow");
         let ctx = test_context();
         let mut app = test_app();
-        app.config.output_dir = dir.clone();
+        app.config.output_dir = dir.0.clone();
         // While this is held, no file gets its name, as on a drive that does not answer.
         let named = app.named.clone();
         let (answer, answered) = mpsc::channel::<()>();
@@ -5891,9 +5747,7 @@ mod tests {
         drop(answer);
         drive.join().unwrap();
         poll_until_done(&mut app, &ctx);
-        let names = named.lock().unwrap().len();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(names, 2, "a recording and a screenshot");
+        assert_eq!(named.lock().unwrap().len(), 2, "a recording and a screenshot");
     }
 
     #[test]
@@ -5951,15 +5805,13 @@ mod tests {
 
         // Start Recording is being pressed again: let go, it would be Stop.
         waiting(&mut app, &dir).send(file()).unwrap();
-        let pass = |app: &mut App, pressed: Option<bool>| {
-            let button = |pressed| egui::Event::PointerButton { pos: pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            let events = pressed.map(button).into_iter().collect();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.poll(ui.ctx()));
-            output.textures_delta.clear(); // No renderer in this test.
+        let waits = |app: &mut App, pressed: Option<bool>| {
+            let events = pressed.map(|pressed| button(pos2(5.0, 5.0), pressed)).into_iter().collect();
+            pass(&ctx, vec2(1280.0, 720.0), events, |ui| app.poll(ui.ctx()));
             app.starting.is_some()
         };
-        assert!([Some(true), None, Some(false)].map(|pressed| pass(&mut app, pressed)) == [true; 3], "started while pressed");
-        assert!(!pass(&mut app, None), "still waiting once let go");
+        assert!([Some(true), None, Some(false)].map(|pressed| waits(&mut app, pressed)) == [true; 3], "started while pressed");
+        assert!(!waits(&mut app, None), "still waiting once let go");
         assert!(said(&mut app).starts_with("Añade una fuente"));
 
         // Another folder was chosen meanwhile: that one is asked, and the first no longer waited for.
@@ -6002,17 +5854,15 @@ mod tests {
 
     #[test]
     fn exit_handles_a_failed_or_disconnected_recording_save() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("could not finalize the MP4".into())).unwrap();
-        assert_eq!(finish_on_exit(RecState::Saving(rx)), None);
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
-        assert_eq!(finish_on_exit(RecState::Saving(rx)), None);
+        assert_eq!(finish_on_exit(RecState::Saving(answered(Err("could not finalize the MP4".into())))), None);
+        let (_, disconnected) = mpsc::channel();
+        assert_eq!(finish_on_exit(RecState::Saving(disconnected)), None);
     }
 
     #[test]
     fn a_volume_or_mute_change_is_saved_without_waiting_for_exit() {
         let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _dir = TestDir::new("test");
         let mut app = test_app();
         app.saved_settings = serde_json::to_string(&app.config).unwrap();
         // Signing out or shutting down Windows ends Tinycorder without its exit, which saved them.
@@ -6021,15 +5871,14 @@ mod tests {
         app.settings_checked -= Duration::from_secs(2);
         app.save_changed_settings();
         let saved = Config::load();
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
         assert!(saved.mic_muted && saved.system_volume == 0.25, "not saved");
     }
 
     #[test]
     fn a_failed_background_save_is_retried_without_another_edit() {
         let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let dir = TestDir::new("test");
+        let path = dir.0.join("settings.json");
         let mut app = test_app();
         app.config.save().unwrap();
         app.saved_settings = serde_json::to_string(&app.config).unwrap();
@@ -6039,22 +5888,19 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         app.settings_checked -= Duration::from_secs(2);
         app.save_changed_settings();
-        let during_failure = Config::load().system_volume;
+        assert_eq!(Config::load().system_volume, 1.0);
         std::fs::remove_dir(&blocked).unwrap();
         // No further slider movement: the once-a-second save must still try again.
         app.settings_checked -= Duration::from_secs(2);
         app.save_changed_settings();
-        let after_retry = Config::load().system_volume;
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(during_failure, 1.0);
-        assert_eq!(after_retry, 0.25, "the failed write was marked saved and never retried");
+        assert_eq!(Config::load().system_volume, 0.25, "the failed write was marked saved and never retried");
     }
 
     #[test]
     fn applying_settings_reports_a_failed_write_and_the_new_choice_can_be_saved_later() {
         let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let dir = TestDir::new("test");
+        let path = dir.0.join("settings.json");
         let mut app = test_app();
         app.config.save().unwrap();
         let before = app.config.replay_seconds;
@@ -6065,17 +5911,13 @@ mod tests {
         let mut draft = app.config.clone();
         draft.replay_seconds = before + 5;
         app.apply_settings(draft);
-        let reported = app.status.as_ref().is_some_and(|status| status.error);
-        let during_failure = Config::load().replay_seconds;
+        assert!(app.status.as_ref().is_some_and(|status| status.error), "applying settings did not report the write failure");
+        assert_eq!(Config::load().replay_seconds, before, "the previous file should still be readable");
         std::fs::remove_dir(&blocked).unwrap();
 
         app.settings_checked -= Duration::from_secs(2);
         app.save_changed_settings();
-        let saved_later = Config::load().replay_seconds;
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(during_failure, before, "the previous file should still be readable");
-        assert_eq!(saved_later, before + 5, "the draft should still be retried after a failure");
-        assert!(reported, "applying settings did not report the write failure");
+        assert_eq!(Config::load().replay_seconds, before + 5, "the draft should still be retried after a failure");
         assert!(app.status.is_none(), "the error stayed after the retry saved the settings");
     }
 
@@ -6141,8 +5983,7 @@ mod tests {
 
     #[test]
     fn a_hotkey_that_starts_or_stops_something_says_so() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         // (recording, replay buffer) before and after the hotkey.
         assert_eq!(hotkey_notice((false, false), (true, false)), Some(("Recording started", true)));
         assert_eq!(hotkey_notice((true, true), (false, true)), Some(("Recording stopped", false)));
@@ -6151,7 +5992,6 @@ mod tests {
         // Nothing changed (a pause, a screenshot, a start that failed): nothing to say.
         assert_eq!(hotkey_notice((true, false), (true, false)), None);
         assert_eq!(hotkey_notice((false, false), (false, false)), None);
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -6254,7 +6094,7 @@ mod tests {
         assert!(!hotkeys_wanted(true, false));
         assert!(hotkeys_wanted(false, false));
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
+        app.settings = settings_on(SettingsPage::General);
         app.sync_hotkeys();
         assert!(!app.hotkeys_bound);
         app.settings = None;
@@ -6354,9 +6194,7 @@ mod tests {
         }
         app.audio_ended();
         assert!(app.status.is_none(), "nothing is recorded");
-        // No such window: a session with nothing to capture.
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        app.rec = nothing_captured(false, true);
         let told = |app: &mut App| {
             app.audio_ended();
             app.status.take().map(|s| s.text)
@@ -6385,18 +6223,15 @@ mod tests {
         let ctx = test_context();
         let mut app = test_app();
         app.config.output_dir = std::env::temp_dir().join(format!("tinycorder-kept-replay-{}", std::process::id()));
-        // A session with nothing to capture (no such window), with half a second in its replay buffer.
+        // With half a second in its replay buffer.
         let session = |app: &mut App| {
-            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-            let session = Session::start(opts, None).unwrap();
-            let mut outputs = session.shared.outputs.lock().unwrap();
+            app.rec = nothing_captured(false, true);
+            let mut outputs = app.active_session().unwrap().shared.outputs.lock().unwrap();
             outputs.set_replay(Some(10));
             for i in 0..15 {
                 let packet = crate::media::Packet { data: vec![0; 8].into(), time: i * 333_333, duration: 333_333, key: i == 0, track: 0 };
                 outputs.video(packet, || Ok(crate::fmp4::Format::Video { width: 64, height: 64, avcc: vec![1; 16] }));
             }
-            drop(outputs);
-            app.rec = RecState::Active { session, mixer: None, recording: None, replay: true };
         };
         // Stopped by the user: it is not wanted.
         session(&mut app);
@@ -6434,9 +6269,7 @@ mod tests {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app();
         for (error, expected) in [(Some("the screen was rotated"), "La captura se detuvo: the screen was rotated. Grabación guardada: "), (None, "Grabación guardada: ")] {
-            let (tx, rx) = mpsc::channel();
-            tx.send(Ok(PathBuf::from("rec.mp4"))).unwrap();
-            (app.rec, app.capture_error) = (RecState::Saving(rx), error.map(str::to_owned));
+            (app.rec, app.capture_error) = (RecState::Saving(answered(Ok(PathBuf::from("rec.mp4")))), error.map(str::to_owned));
             app.poll(&test_context());
             let status = app.status.take().expect("a status");
             assert!(status.text.starts_with(expected) && status.file.is_some(), "{}", status.text);
@@ -6553,9 +6386,7 @@ mod tests {
         for (result, kept) in [(Ok(PathBuf::from("rec.mp4")), false), (Err("disk full".to_owned()), true)] {
             let mut app = test_app();
             app.config.recording_started(PathBuf::from("rec.mp4"));
-            let (tx, rx) = mpsc::channel();
-            tx.send(result).unwrap();
-            app.rec = RecState::Saving(rx);
+            app.rec = RecState::Saving(answered(result));
             app.poll(&ctx);
             assert_eq!(!app.config.unfinished.is_empty(), kept);
         }
@@ -6654,9 +6485,7 @@ mod tests {
         let mut app = test_app();
         // The recorded window was closed: its handle no longer exists.
         app.selected = Some(SourceId::Window(0));
-        let (tx, rx) = mpsc::channel();
-        tx.send(Ok(PathBuf::from("rec.mp4"))).unwrap();
-        app.rec = RecState::Saving(rx);
+        app.rec = RecState::Saving(answered(Ok(PathBuf::from("rec.mp4"))));
         app.poll(&ctx);
         let status = app.status.as_ref().expect("status");
         assert!(status.text.starts_with("Grabación guardada"), "status: {}", status.text);
@@ -6877,17 +6706,13 @@ mod tests {
         for (skipped, dialog) in [(None, true), (Some("8.0.0"), true), (Some("9.0.0"), false)] {
             let mut app = test_app();
             app.config.skipped_version = skipped.map(str::to_owned);
-            let (tx, rx) = mpsc::channel();
-            tx.send(Ok(Some(release.clone()))).unwrap();
-            app.update_check = Some(UpdateCheck { result: rx, manual: false });
+            app.update_check = Some(UpdateCheck { result: answered(Ok(Some(release.clone()))), manual: false });
             app.poll(&ctx);
             assert_eq!(app.update_dialog, dialog, "skipped version: {skipped:?}");
             assert_eq!(app.update.as_ref(), Some(&release), "the status bar link is always shown");
         }
         let mut app = test_app();
-        let (tx, rx) = mpsc::channel();
-        tx.send(Ok(None)).unwrap();
-        app.update_check = Some(UpdateCheck { result: rx, manual: false });
+        app.update_check = Some(UpdateCheck { result: answered(Ok(None)), manual: false });
         app.poll(&ctx);
         assert!(!app.update_dialog, "no newer release");
     }
@@ -6922,9 +6747,7 @@ mod tests {
         (app.update, app.update_dialog) = (Some(installing.clone()), true);
         let (_download, downloading) = mpsc::channel();
         app.updating = Updating::Downloading(downloading);
-        let (tx, rx) = mpsc::channel();
-        tx.send(Ok(None)).unwrap();
-        app.update_check = Some(UpdateCheck { result: rx, manual: true });
+        app.update_check = Some(UpdateCheck { result: answered(Ok(None)), manual: true });
         app.poll(&ctx);
         assert_eq!(app.update.as_ref(), Some(&installing));
         assert!(app.update_dialog, "the dialog shows the download");
@@ -6933,8 +6756,7 @@ mod tests {
 
     #[test]
     fn a_requested_update_check_reports_success_failure_and_a_stopped_worker() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let ctx = test_context();
         for (result, expected, error) in [
             (Some(Ok(None)), "Tinycorder is up to date.", false),
@@ -6959,29 +6781,22 @@ mod tests {
             assert!(app.update_check.is_none(), "another check can now be requested");
         }
         let mut app = test_app();
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("offline".into())).unwrap();
-        app.update_check = Some(UpdateCheck { result: rx, manual: false });
+        app.update_check = Some(UpdateCheck { result: answered(Err("offline".into())), manual: false });
         app.poll(&ctx);
         assert!(app.status.is_none(), "automatic checks remain quiet on failure");
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_failed_update_download_is_told() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let ctx = test_context();
         let mut app = test_app();
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("the file does not match its SHA-256".into())).unwrap();
-        app.updating = Updating::Downloading(rx);
+        app.updating = Updating::Downloading(answered(Err("the file does not match its SHA-256".into())));
         app.poll(&ctx);
         match &app.updating {
             Updating::Failed(e) => assert_eq!(e, "Could not download the update: the file does not match its SHA-256"),
             _ => panic!("not failed"),
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -7023,37 +6838,19 @@ mod tests {
 
     #[test]
     fn settings_page_names_and_the_general_heading_are_translated() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::Russian);
+        let _language = TestLanguage::set(Language::Russian);
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
-        let ctx = test_context();
+        app.settings = settings_on(SettingsPage::General);
         let frame = eframe::Frame::_new_kittest();
-        let mut shapes = Vec::new();
-        for _ in 0..4 {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| app.settings_dialog(ui.ctx(), &frame));
-            output.textures_delta.clear(); // no renderer
-            shapes = output.shapes;
-        }
-        let mut texts = Vec::new();
-        let mut pending: Vec<egui::Shape> = shapes.into_iter().map(|s| s.shape).collect();
-        while let Some(shape) = pending.pop() {
-            match shape {
-                egui::Shape::Vec(inner) => pending.extend(inner),
-                egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
-                _ => {}
-            }
-        }
-        i18n::set(Language::Spanish);
-        assert_eq!(texts.iter().filter(|s| *s == "Общие").count(), 2, "the page button and heading: {texts:?}");
-        assert!(texts.iter().any(|s| s == "Аудио"), "the Audio page button: {texts:?}");
-        assert!(!texts.iter().any(|s| s == "General" || s == "Audio"));
+        let texts = texts(&dialog_shapes(&test_context(), |ctx| app.settings_dialog(ctx, &frame)));
+        assert_eq!(texts.iter().filter(|(s, _)| s == "Общие").count(), 2, "the page button and heading: {texts:?}");
+        assert!(texts.iter().any(|(s, _)| s == "Аудио"), "the Audio page button: {texts:?}");
+        assert!(!texts.iter().any(|(s, _)| s == "General" || s == "Audio"));
     }
 
     #[test]
     fn the_settings_dialog_keeps_its_width_on_every_page_in_every_language() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         let pages = [SettingsPage::General, SettingsPage::Recording, SettingsPage::Audio, SettingsPage::Hotkeys];
         // The Hotkeys page also while its first and last rows wait for a key, and while a second
         // combination is being added (row 13: push-to-talk's).
@@ -7070,33 +6867,21 @@ mod tests {
                 // And the fonts: Segoe UI on Windows.
                 apply_language(&ctx, Some(language), crate::platform::sys::ui_fonts(), crate::platform::sys::cjk_font);
                 let frame = eframe::Frame::_new_kittest();
-                let mut shapes = Vec::new();
-                // The first passes size the dialog.
-                for _ in 0..4 {
-                    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), ..Default::default() };
-                    let mut output = ctx.run_ui(input, |ui| app.settings_dialog(ui.ctx(), &frame));
-                    output.textures_delta.clear(); // no renderer
-                    shapes = output.shapes;
-                }
+                let shapes = dialog_shapes(&ctx, |ctx| app.settings_dialog(ctx, &frame));
                 let rect = ctx.memory(|m| m.area_rect(egui::Id::unique("settings"))).expect("the dialog was shown");
                 widths.push(rect.width());
-                let mut pending: Vec<egui::Shape> = shapes.into_iter().map(|c| c.shape).collect();
-                while let Some(shape) = pending.pop() {
-                    match shape {
-                        egui::Shape::Vec(inner) => pending.extend(inner),
-                        egui::Shape::Text(t) => assert!(!t.galley.elided, "{language:?} {page:?}: {:?} is cut", t.galley.text()),
-                        _ => {}
-                    }
+                for shape in &shapes {
+                    let egui::Shape::Text(t) = shape else { continue };
+                    assert!(!t.galley.elided, "{language:?} {page:?}: {:?} is cut", t.galley.text());
                 }
             }
             assert!(widths.iter().all(|&w| w == widths[0]), "{language:?}: {widths:?}");
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_long_status_keeps_its_links_and_the_cpu_inside_the_window() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in Language::ALL {
             i18n::set(language);
             // The bundled font (Linux, macOS) and, on Windows, the system's.
@@ -7112,39 +6897,22 @@ mod tests {
                     }
                     let ctx = test_context();
                     apply_language(&ctx, Some(language), fonts.clone(), crate::platform::sys::cjk_font);
-                    let mut output = None;
-                    // The fonts change at the second pass.
-                    for _ in 0..2 {
-                        let input = egui::RawInput {
-                            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.0))),
-                            ..Default::default()
-                        };
-                        let mut pass = ctx.run_ui(input, |ui| {
-                            egui::Panel::bottom("status")
-                                .frame(egui::Frame::new().inner_margin(Margin::symmetric(10, 4)))
-                                .show(ui, |ui| app.status_bar(ui));
-                        });
-                        pass.textures_delta.clear(); // No renderer in this test.
-                        output = Some(pass);
-                    }
-                    let mut pending: Vec<_> = output.unwrap().shapes.into_iter().map(|s| s.shape).collect();
-                    let mut cpu = None;
-                    let mut link = None;
-                    while let Some(shape) = pending.pop() {
-                        match shape {
-                            egui::Shape::Vec(inner) => pending.extend(inner),
-                            egui::Shape::Text(t) => {
-                                // egui lays labels out in whole points, so a text can overhang its place by a
-                                // fraction of a point.
-                                let rect = t.galley.rect.translate(t.pos.to_vec2()).shrink(0.5);
-                                assert!(rect.left() >= 10.0 && rect.right() <= width - 10.0 && rect.top() >= 580.0 && rect.bottom() <= 616.0,
-                                    "{language:?}, width {width}, update {update}: {} at {rect:?}", t.galley.text());
-                                match t.galley.text() {
-                                    "CPU: 12.3%" => cpu = Some(rect),
-                                    text if text == tr!("Mostrar en la carpeta", "Show in folder") => link = Some(rect),
-                                    _ => {}
-                                }
-                            }
+                    let shapes = drawn(&ctx, vec2(width, 620.0), |ui| {
+                        egui::Panel::bottom("status")
+                            .frame(egui::Frame::new().inner_margin(Margin::symmetric(10, 4)))
+                            .show(ui, |ui| app.status_bar(ui));
+                    });
+                    let (mut cpu, mut link) = (None, None);
+                    for shape in &shapes {
+                        let egui::Shape::Text(t) = shape else { continue };
+                        // egui lays labels out in whole points, so a text can overhang its place by a
+                        // fraction of a point.
+                        let rect = t.galley.rect.translate(t.pos.to_vec2()).shrink(0.5);
+                        assert!(rect.left() >= 10.0 && rect.right() <= width - 10.0 && rect.top() >= 580.0 && rect.bottom() <= 616.0,
+                            "{language:?}, width {width}, update {update}: {} at {rect:?}", t.galley.text());
+                        match t.galley.text() {
+                            "CPU: 12.3%" => cpu = Some(rect),
+                            text if text == tr!("Mostrar en la carpeta", "Show in folder") => link = Some(rect),
                             _ => {}
                         }
                     }
@@ -7157,12 +6925,11 @@ mod tests {
                 }
             }
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn the_controls_fit_in_every_language() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in Language::ALL {
             i18n::set(language);
             let fonts = if cfg!(windows) { vec![None, crate::platform::sys::ui_fonts()] } else { vec![None] };
@@ -7191,39 +6958,21 @@ mod tests {
                 assert_eq!(drawn, 3, "{language:?}, width {width}");
             }
         }
-        i18n::set(Language::Spanish);
     }
 
     /// The cursor with the pointer over `text`, drawn by `draw`.
     fn cursor_over(text: &str, mut draw: impl FnMut(&mut egui::Ui)) -> egui::CursorIcon {
         let ctx = test_context();
         apply_theme(&ctx);
-        let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, 800.0)));
-        let mut place = None;
-        // The first passes lay it out and say where the text is.
-        for _ in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, &mut draw);
-            output.textures_delta.clear(); // No renderer in this test.
-            let mut pending: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
-            while let Some(shape) = pending.pop() {
-                match shape {
-                    egui::Shape::Vec(inner) => pending.extend(inner),
-                    egui::Shape::Text(t) if t.galley.text() == text => place = Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
-                    _ => {}
-                }
-            }
-        }
-        let at = place.unwrap_or_else(|| panic!("{text:?} is not drawn"));
-        let input = egui::RawInput { screen_rect: screen, events: vec![egui::Event::PointerMoved(at)], ..Default::default() };
-        let mut output = ctx.run_ui(input, &mut draw);
-        output.textures_delta.clear();
-        output.platform_output.cursor_icon
+        let size = vec2(1180.0, 800.0);
+        let texts = texts(&drawn(&ctx, size, &mut draw));
+        let at = place(&texts, text).unwrap_or_else(|| panic!("{text:?} is not drawn"));
+        pass(&ctx, size, vec![egui::Event::PointerMoved(at)], draw).platform_output.cursor_icon
     }
 
     #[test]
     fn clickable_texts_show_the_pointing_hand() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         app.status = Some(saved("Recording saved: rec.mp4".into(), PathBuf::from("rec.mp4")));
         app.update = Some(Release { version: "10.10.10".into(), installer: None });
@@ -7238,16 +6987,15 @@ mod tests {
         assert_eq!(cursor_over("CPU: 12.3%", &mut status_bar), egui::CursorIcon::Text);
 
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
+        app.settings = settings_on(SettingsPage::General);
         let frame = eframe::Frame::_new_kittest();
         let cursor = cursor_over("Report a bug", |ui: &mut egui::Ui| app.settings_dialog(ui.ctx(), &frame));
         assert_eq!(cursor, egui::CursorIcon::PointingHand);
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn update_dialog_buttons_stay_inside_it_in_every_language() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         let installer = crate::update::Installer { url: "https://example.com".into(), sha256: String::new() };
         let error = "Could not download the update: ".to_owned() + &"a long message from Windows ".repeat(8);
         let cases = |l| [(l, None, false), (l, Some(installer.clone()), false), (l, Some(installer.clone()), true)];
@@ -7261,18 +7009,16 @@ mod tests {
             app.update = Some(Release { version: "10.10.10".into(), installer });
             app.update_dialog = true;
             let ctx = test_context();
-            let flat = dialog_shapes(&ctx, |ctx| app.update_dialog(ctx));
-            assert_dialog_fits(language, tr!("Nueva versión disponible", "New version available"), &flat);
-            let update_now = tr!("Actualizar ahora", "Update now");
-            let drawn = flat.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == update_now));
+            let shapes = dialog_shapes(&ctx, |ctx| app.update_dialog(ctx));
+            assert_dialog_fits(language, tr!("Nueva versión disponible", "New version available"), &shapes);
+            let drawn = place(&texts(&shapes), tr!("Actualizar ahora", "Update now")).is_some();
             assert_eq!(drawn, can_update, "{language:?}: Update now is offered only with an installer, and not after a failure");
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn the_exit_dialog_fits_in_every_language() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in Language::ALL {
             i18n::set(language);
             let mut app = test_app();
@@ -7280,12 +7026,11 @@ mod tests {
             let flat = dialog_shapes(&test_context(), |ctx| app.exit_dialog(ctx));
             assert_dialog_fits(language, tr!("¿Salir mientras se graba?", "Exit while recording?"), &flat);
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn the_diagnostics_dialog_fits_in_every_language() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in Language::ALL {
             i18n::set(language);
             for copied in [false, true] {
@@ -7296,75 +7041,45 @@ mod tests {
                 let flat = drawn(&test_context(), vec2(900.0, 620.0), |ui| app.diagnostics_dialog(ui.ctx()));
                 assert_dialog_fits(language, tr!("Diagnóstico", "Diagnostics"), &flat);
                 let button = if copied { tr!("Copiado", "Copied") } else { tr!("Copiar", "Copy") };
-                let bottom = flat.iter().find_map(|s| match s {
-                    egui::Shape::Text(t) if t.galley.text() == button => Some(t.visual_bounding_rect().max.y),
-                    _ => None,
-                });
+                let bottom = texts(&flat).iter().find(|(text, _)| text == button).map(|(_, rect)| rect.max.y);
                 assert!(bottom.is_some_and(|y| y < 610.0), "{language:?}: the button ends at {bottom:?}");
             }
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn copy_takes_the_diagnostics_as_the_user_left_them() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let (mut app, ctx) = (test_app(), test_context());
         app.set_status("Could not start recording: no GPU", None, true);
         app.open_diagnostics(&ctx);
         let dialog = app.diagnostics.as_mut().unwrap();
         assert!(dialog.text.contains("Could not start recording: no GPU"), "{}", dialog.text);
         dialog.text = "what the user left".into();
-        let flat = dialog_shapes(&ctx, |ctx| app.diagnostics_dialog(ctx));
-        let button = |flat: &[egui::Shape], text: &str| {
-            flat.iter().find_map(|s| match s {
-                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
-                _ => None,
-            })
-        };
-        let at = button(&flat, "Copy").expect("the button");
-        let mut copied = Vec::new();
-        for pressed in [true, false] {
-            let events = vec![
-                egui::Event::PointerMoved(at),
-                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-            ];
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| app.diagnostics_dialog(ui.ctx()));
-            output.textures_delta.clear(); // no renderer
-            copied.extend(output.platform_output.commands);
-        }
+        let shown = |app: &mut App| texts(&dialog_shapes(&ctx, |ctx| app.diagnostics_dialog(ctx)));
+        let press = |app: &mut App, events| pass(&ctx, vec2(1280.0, 720.0), events, |ui| app.diagnostics_dialog(ui.ctx())).platform_output.commands;
+        let click = |app: &mut App, at| [true, false].map(|pressed| press(app, vec![egui::Event::PointerMoved(at), button(at, pressed)])).concat();
+        let at = place(&shown(&mut app), "Copy").expect("the button");
+        let copied = click(&mut app, at);
         assert!(matches!(&copied[..], [egui::OutputCommand::CopyText(text)] if text == "what the user left"), "{copied:?}");
-        let flat = dialog_shapes(&ctx, |ctx| app.diagnostics_dialog(ctx));
-        assert!(button(&flat, "Copied").is_some(), "it says so");
+        let texts = shown(&mut app);
+        assert!(place(&texts, "Copied").is_some(), "it says so");
         // Changed by the user, it is no longer what was copied.
-        let press = |app: &mut App, events| {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))), events, ..Default::default() };
-            ctx.run_ui(input, |ui| app.diagnostics_dialog(ui.ctx())).textures_delta.clear(); // no renderer
-        };
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-        let field = button(&flat, "what the user left").expect("the text");
-        for pressed in [true, false] {
-            press(&mut app, vec![egui::Event::PointerMoved(field), egui::Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
-        }
+        click(&mut app, place(&texts, "what the user left").expect("the text"));
         press(&mut app, vec![egui::Event::Text("X".into())]);
         let dialog = app.diagnostics.as_ref().unwrap();
         assert!(dialog.text.contains('X') && !dialog.copied, "{}", dialog.text);
-        press(&mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        press(&mut app, vec![key(egui::Key::Escape, true)]);
         assert!(app.diagnostics.is_none(), "Escape closes it");
         assert!(egui::TextEdit::load_state(&ctx, egui::Id::unique("diagnostics text")).is_none(), "nothing of it stays");
         // Opened again, Ctrl+Z does not bring back what was there before.
         app.open_diagnostics(&ctx);
         app.diagnostics.as_mut().unwrap().text = "the next one".into();
-        let flat = dialog_shapes(&ctx, |ctx| app.diagnostics_dialog(ctx));
-        let field = button(&flat, "the next one").expect("the text");
-        for pressed in [true, false] {
-            press(&mut app, vec![egui::Event::PointerMoved(field), egui::Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
-        }
-        press(&mut app, vec![key(egui::Key::Z, egui::Modifiers::COMMAND)]);
+        let field = place(&shown(&mut app), "the next one").expect("the text");
+        click(&mut app, field);
+        let undo = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        press(&mut app, vec![undo]);
         assert_eq!(app.diagnostics.as_ref().unwrap().text, "the next one");
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -7383,13 +7098,11 @@ mod tests {
         assert!(!text.contains("private name") && !text.contains("Secret"), "{text}");
     }
 
-    /// A session with nothing to capture: no such window.
     #[cfg(windows)]
     #[test]
     fn the_diagnostics_tell_of_the_last_recording_once_it_has_ended() {
         let (mut app, ctx) = (test_app(), test_context());
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: None, replay: true };
+        app.rec = nothing_captured(false, true);
         app.open_diagnostics(&ctx);
         assert!(app.diagnostics.take().unwrap().text.contains("Recording or replay buffer now:\n  Source: none\n  Encoder: none started\n"));
         app.stop_session(&ctx, StopReason::User);
@@ -7397,15 +7110,13 @@ mod tests {
         let text = app.diagnostics.take().unwrap().text;
         assert!(text.contains("Last recording or replay buffer, ended at ") && text.contains("  Encoder: none started\n"), "{text}");
         // A recording that cannot be written stops by itself.
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        let session = Session::start(opts, None).unwrap();
+        app.rec = nothing_captured(true, false);
         {
-            let mut outputs = session.shared.outputs.lock().unwrap();
+            let mut outputs = app.active_session().unwrap().shared.outputs.lock().unwrap();
             outputs.start_file(std::env::current_exe().unwrap().join("rec.mp4"));
             let packet = crate::media::Packet { data: vec![0; 8].into(), time: 0, duration: 333_333, key: true, track: 0 };
             outputs.video(packet, || Ok(crate::fmp4::Format::Video { width: 64, height: 64, avcc: vec![1; 16] }));
         }
-        app.rec = RecState::Active { session, mixer: None, recording: Some(Recording), replay: false };
         app.poll(&ctx);
         app.open_diagnostics(&ctx);
         let text = app.diagnostics.take().unwrap().text;
@@ -7425,15 +7136,10 @@ mod tests {
             output.textures_delta.clear(); // no renderer
             output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose)
         };
-        // No such window: a session with nothing to capture.
-        let session = |recording| {
-            let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-            RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording, replay: true }
-        };
         assert!(!close(&mut app) && !app.exit_dialog, "nothing is recorded");
-        app.rec = session(None);
+        app.rec = nothing_captured(false, true);
         assert!(!close(&mut app) && !app.exit_dialog, "only the replay buffer runs");
-        app.rec = session(Some(Recording));
+        app.rec = nothing_captured(true, true);
         assert!(close(&mut app) && app.exit_dialog, "a recording is asked about");
         assert!(close(&mut app) && app.exit_dialog, "and again, not taken as a yes");
         app.exit_confirmed = true;
@@ -7445,6 +7151,11 @@ mod tests {
         app.rec = RecState::Idle;
         assert!(!close(&mut app) && !app.exit_dialog, "nothing left to ask");
         assert!(!app.quitting, "the close button hides the window in the tray again");
+        // With Close to the system tray on, but no tray icon.
+        app.config.close_to_tray = true;
+        app.rec = nothing_captured(true, true);
+        assert!(close(&mut app) && app.exit_dialog, "without a tray icon the window must still ask before quitting");
+        assert!(!app.closed_to_tray);
     }
 
     /// What a dialog draws, once the first passes have sized it.
@@ -7454,13 +7165,15 @@ mod tests {
 
     /// What `draw` draws in a window of `size`, once the first passes have laid it out.
     fn drawn(ctx: &egui::Context, size: Vec2, mut draw: impl FnMut(&mut egui::Ui)) -> Vec<egui::Shape> {
-        let mut pending = Vec::new();
-        for _ in 0..3 {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-            let mut output = ctx.run_ui(input, &mut draw);
-            output.textures_delta.clear(); // no renderer
-            pending = output.shapes.into_iter().map(|c| c.shape).collect();
+        for _ in 0..2 {
+            pass(ctx, size, vec![], &mut draw);
         }
+        flat(pass(ctx, size, vec![], draw))
+    }
+
+    /// The shapes of a pass, without groups.
+    fn flat(output: egui::FullOutput) -> Vec<egui::Shape> {
+        let mut pending: Vec<_> = output.shapes.into_iter().map(|c| c.shape).collect();
         let mut flat = Vec::new();
         while let Some(shape) = pending.pop() {
             match shape {
@@ -7469,6 +7182,20 @@ mod tests {
             }
         }
         flat
+    }
+
+    /// The texts among `shapes`, and where they are.
+    fn texts(shapes: &[egui::Shape]) -> Vec<(String, Rect)> {
+        let text = |s: &egui::Shape| match s {
+            egui::Shape::Text(t) => Some((t.galley.text().to_owned(), s.visual_bounding_rect())),
+            _ => None,
+        };
+        shapes.iter().filter_map(text).collect()
+    }
+
+    /// Where `text` is, if it is there.
+    fn place(texts: &[(String, Rect)], text: &str) -> Option<egui::Pos2> {
+        texts.iter().find(|(t, _)| t == text).map(|(_, rect)| rect.center())
     }
 
     /// Nothing in the dialog starts left of its title or sticks out of the width it is kept to.
@@ -7490,14 +7217,13 @@ mod tests {
 
     #[test]
     fn chinese_or_japanese_without_a_font_shows_in_english() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         let ctx = test_context();
         let warning = apply_language(&ctx, Some(Language::Japanese), None, |_| None);
         assert_eq!(i18n::current(), Language::English);
         assert!(warning.is_some_and(|w| w.contains("Japanese")));
         let warning = apply_language(&ctx, Some(Language::German), None, |_| panic!("German needs no extra font"));
         assert_eq!((warning, i18n::current()), (None, Language::German));
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -7515,7 +7241,7 @@ mod tests {
 
     #[test]
     fn titles_have_a_font_with_or_without_the_systems() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         // Windows always has Segoe UI; Linux and macOS keep the bundled font.
         assert_eq!(crate::platform::sys::ui_fonts().is_some(), cfg!(windows));
         for fonts in [None, crate::platform::sys::ui_fonts()] {
@@ -7531,12 +7257,11 @@ mod tests {
             let title = FontId::new(14.0, egui::FontFamily::Name(TITLE_FONT.into()));
             assert!(ctx.fonts_mut(|f| f.has_glyphs(&title, tr!("Ajustes", "Settings"))));
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn the_system_font_draws_chinese_and_japanese() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in [Language::Japanese, Language::ChineseSimplified, Language::ChineseTraditional] {
             // Not every machine has one; then the test above covers what happens.
             let Some((font, face)) = crate::platform::sys::cjk_font(language) else { continue };
@@ -7551,15 +7276,14 @@ mod tests {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font_id, tr!("Ajustes", "Settings"))), "{language:?}");
             }
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_recording_cut_short_is_repaired_at_start_up() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tinycorder-recover-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("cut.mp4");
+        let (_settings, dir) = (TestDir::new("test"), TestDir::new("recover"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("cut.mp4");
         // Writing stopped inside the last fragment's data.
         let (mut file, _, _) = crate::mp4::tests::fragmented();
         file.truncate(file.len() - 42);
@@ -7579,8 +7303,8 @@ mod tests {
             }
             (app, on_disk)
         };
-        let gone = dir.join("gone.mp4");
-        let elsewhere = dir.join("unplugged").join("cut.mp4");
+        let gone = dir.0.join("gone.mp4");
+        let elsewhere = dir.0.join("unplugged").join("cut.mp4");
         let (app, on_disk) = start(&[path.clone(), gone.clone(), elsewhere.clone()], false);
         // Marked on disk before the repair: a file that crashed it would crash every start.
         assert_eq!(on_disk.iter().map(|u| u.tried).collect::<Vec<_>>(), [true, false, false]);
@@ -7598,8 +7322,6 @@ mod tests {
         // A recording that finished (so is regular), or that is gone: nothing to say.
         let (app, _) = start(&[path.clone(), gone], false);
         assert!(app.status.is_none() && app.config.unfinished.iter().all(|u| u.path == elsewhere));
-        std::fs::remove_dir_all(&dir).unwrap();
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("tinycorder-test-{}", std::process::id())));
     }
 
     #[test]
@@ -7615,31 +7337,26 @@ mod tests {
     }
 
     /// One pass of the settings dialog with `events` as input.
-    fn settings_pass(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+    fn settings_pass(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
         let frame = eframe::Frame::_new_kittest();
-        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.settings_dialog(ui.ctx(), &frame));
-        output.textures_delta.clear();
+        pass(ctx, vec2(1280.0, 720.0), events, |ui| app.settings_dialog(ui.ctx(), &frame))
+    }
+
+    /// Settings with a row of the hotkeys waiting for a key.
+    fn waiting_for_a_key(row: usize) -> (egui::Context, App) {
+        let (ctx, mut app) = (test_context(), test_app());
+        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(row) });
+        settings_pass(&ctx, &mut app, Vec::new());
+        (ctx, app)
     }
 
     /// One pass of the Sources dock with `events` as input; the texts drawn, and where.
-    fn sources_pass(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
-        let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| app.sources_dock(ui));
-        output.textures_delta.clear();
-        let mut texts = Vec::new();
-        let mut pending: Vec<egui::Shape> = output.shapes.into_iter().map(|c| c.shape).collect();
-        while let Some(shape) = pending.pop() {
-            match shape {
-                egui::Shape::Vec(inner) => pending.extend(inner),
-                egui::Shape::Text(t) => texts.push((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
-                _ => {}
-            }
-        }
-        texts
+    fn sources_pass(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        texts(&flat(pass(ctx, vec2(400.0, 300.0), events, |ui| app.sources_dock(ui))))
     }
 
     /// A click of `button` at `at`: pressed in one pass, released in the next.
-    fn click(ctx: &egui::Context, app: &mut App, at: egui::Pos2, button: egui::PointerButton) -> Vec<(String, egui::Pos2)> {
+    fn click(ctx: &egui::Context, app: &mut App, at: egui::Pos2, button: egui::PointerButton) -> Vec<(String, Rect)> {
         let event = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE };
         sources_pass(ctx, app, vec![egui::Event::PointerMoved(at), event(true)]);
         sources_pass(ctx, app, vec![event(false)]);
@@ -7656,21 +7373,20 @@ mod tests {
         let ctx = test_context();
         sources_pass(&ctx, &mut app, Vec::new());
         let texts = sources_pass(&ctx, &mut app, Vec::new());
-        let find = |texts: &[(String, egui::Pos2)], start: &str| texts.iter().find(|(t, _)| t.starts_with(start)).map(|(_, at)| *at);
         let remove = tr!("Quitar cámara", "Remove Camera");
-        assert!(find(&texts, remove).is_none(), "no options before the right click");
+        assert!(!texts.iter().any(|(t, _)| t.starts_with(remove)), "no options before the right click");
         // Right-click the camera's row, then its option.
-        let row = find(&texts, tr!("Dispositivo de captura de vídeo", "Video Capture Device")).expect("camera row drawn");
+        let row = place(&texts, tr!("Dispositivo de captura de vídeo", "Video Capture Device")).expect("camera row drawn");
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
-        let option = find(&texts, remove).expect("the camera's options open on a right click");
-        assert!(find(&texts, tr!("Seleccionar región…", "Select Region…")).is_none(), "only the camera's options");
+        let option = place(&texts, remove).expect("the camera's options open on a right click");
+        assert!(!texts.iter().any(|(t, _)| t.starts_with(tr!("Seleccionar región…", "Select Region…"))), "only the camera's options");
         click(&ctx, &mut app, option, egui::PointerButton::Primary);
         assert!(app.config.camera.is_none(), "the camera was not removed");
         // The screen's row has its own.
         let texts = sources_pass(&ctx, &mut app, Vec::new());
-        let row = find(&texts, tr!("Captura de pantalla", "Display Capture")).expect("source row drawn");
+        let row = place(&texts, tr!("Captura de pantalla", "Display Capture")).expect("source row drawn");
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
-        assert!(find(&texts, tr!("Seleccionar región…", "Select Region…")).is_some());
+        assert!(place(&texts, tr!("Seleccionar región…", "Select Region…")).is_some());
     }
 
     #[cfg(windows)]
@@ -7686,18 +7402,17 @@ mod tests {
         app.camera = Some(Camera::start_with(|_, _| Ok(()), true, None));
         let ctx = test_context();
         sources_pass(&ctx, &mut app, Vec::new());
-        let find = |texts: &[(String, egui::Pos2)], start: &str| texts.iter().find(|(t, _)| t.starts_with(start)).map(|(_, at)| *at);
-        let screen = tr!("Captura de pantalla", "Display Capture");
+        let screen_shown = |texts: &[(String, Rect)]| texts.iter().any(|(t, _)| t.starts_with(tr!("Captura de pantalla", "Display Capture")));
         let texts = sources_pass(&ctx, &mut app, Vec::new());
-        assert!(find(&texts, screen).is_some());
-        let row = find(&texts, "Cam").expect("camera row drawn");
+        assert!(screen_shown(&texts));
+        let row = place(&texts, "Cam").expect("camera row drawn");
         let texts = click(&ctx, &mut app, row, egui::PointerButton::Secondary);
-        let option = find(&texts, tr!("Grabar solo la cámara", "Record Only the Camera")).expect("the option is in the camera's menu");
+        let option = place(&texts, tr!("Grabar solo la cámara", "Record Only the Camera")).expect("the option is in the camera's menu");
         app.window_gone = Some(WindowGone { until: Instant::now(), next: Instant::now(), known: Default::default(), error: None });
         let texts = click(&ctx, &mut app, option, egui::PointerButton::Primary);
         assert!(app.config.camera_only() && app.has_source());
         assert!(app.window_gone.is_none(), "a closed window is still looked for");
-        assert!(find(&texts, screen).is_none(), "the screen is not recorded, but its row shows");
+        assert!(!screen_shown(&texts), "the screen is not recorded, but its row shows");
         // Nothing of the screen's applies, and the camera is not drawn over itself.
         assert!(app.config.recorded_region().is_none() && !app.config.stretches() && app.overlay().is_none());
         // What was chosen of the screen is kept for later, also when the camera cannot be captured.
@@ -7711,23 +7426,18 @@ mod tests {
     #[test]
     fn escape_while_waiting_for_a_hotkey_keeps_the_dialog_open() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(0) });
-        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        let ctx = test_context();
-        settings_pass(&ctx, &mut app, Vec::new());
-        settings_pass(&ctx, &mut app, vec![escape.clone()]);
+        let (ctx, mut app) = waiting_for_a_key(0);
+        settings_pass(&ctx, &mut app, vec![key(egui::Key::Escape, true)]);
         let dialog = app.settings.as_ref().expect("still open");
         assert!(dialog.capturing.is_none(), "the wait for a hotkey ended");
         // Another Escape, with no wait, closes it.
-        settings_pass(&ctx, &mut app, vec![escape]);
+        settings_pass(&ctx, &mut app, vec![key(egui::Key::Escape, true)]);
         assert!(app.settings.is_none());
     }
 
     #[test]
     fn a_key_alone_is_taken_only_for_push_to_talk() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = test_context();
         // Rows: Start / Stop Recording is the first, push-to-talk the last (6).
         // Each row's hotkey before, and the one wanted after.
         for (lone, row, before, wanted) in [
@@ -7737,12 +7447,9 @@ mod tests {
             (egui::Key::ControlLeft, 6, None, cfg!(windows).then_some("ControlLeft")),
             (egui::Key::CapsLock, 6, None, cfg!(windows).then_some("CapsLock")),
         ] {
-            let key = |pressed| egui::Event::Key { key: lone, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-            let mut app = test_app();
-            app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(row) });
-            settings_pass(&ctx, &mut app, Vec::new());
-            settings_pass(&ctx, &mut app, vec![key(true)]);
-            settings_pass(&ctx, &mut app, vec![key(false)]);
+            let (ctx, mut app) = waiting_for_a_key(row);
+            settings_pass(&ctx, &mut app, vec![key(lone, true)]);
+            settings_pass(&ctx, &mut app, vec![key(lone, false)]);
             let dialog = app.settings.as_ref().unwrap();
             let hotkeys = &dialog.draft.hotkeys;
             let set = if row == 0 { hotkeys.record.as_deref() } else { hotkeys.push_to_talk.as_deref() };
@@ -7765,7 +7472,7 @@ mod tests {
                 for key in [egui::Key::F9, egui::Key::R] {
                     let ctx = test_context();
                     let mut app = test_app();
-                    app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: None });
+                    app.settings = settings_on(SettingsPage::Hotkeys);
                     let event = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
                     if held_before {
                         settings_pass(&ctx, &mut app, vec![event(super_key, true, egui::Modifiers::NONE)]);
@@ -7790,9 +7497,9 @@ mod tests {
         }
         // Super and the actual key can be pressed and let go within one window pass.
         let mut wait = KeyWait::default();
-        let event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-        assert_eq!(wait.frame(&[event(egui::Key::SuperLeft, true), event(egui::Key::F9, true), event(egui::Key::F9, false), event(egui::Key::SuperLeft, false)], false, false), None);
-        assert_eq!(wait.frame(&[event(egui::Key::F9, true)], false, false), Some(Some("F9".into())));
+        let events = [key(egui::Key::SuperLeft, true), key(egui::Key::F9, true), key(egui::Key::F9, false), key(egui::Key::SuperLeft, false)];
+        assert_eq!(wait.frame(&events, false, false), None);
+        assert_eq!(wait.frame(&[key(egui::Key::F9, true)], false, false), Some(Some("F9".into())));
     }
 
     #[test]
@@ -7809,9 +7516,7 @@ mod tests {
             let mac = cfg!(target_os = "macos");
             let modifiers = egui::Modifiers { ctrl: !mac, command: true, alt, shift, mac_cmd: mac };
             let events = vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }];
-            let frame = eframe::Frame::_new_kittest();
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.settings_dialog(ui.ctx(), &frame));
-            output.textures_delta.clear();
+            let output = settings_pass(&ctx, &mut app, events);
             let closes = output.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::Close));
             settings_pass(&ctx, &mut app, Vec::new());
             assert!(!closes && ctx.zoom_factor() == 1.2, "{key:?}, Alt {alt}, Shift {shift}: closes {closes}, zoom {}", ctx.zoom_factor());
@@ -7826,7 +7531,6 @@ mod tests {
     fn a_key_alone_is_one_let_go_with_no_other_pressed_since_the_wait_began() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         use egui::Key::{AltLeft, AltRight, C, ControlLeft, Exclamationmark, Num1, ShiftLeft, T, V};
-        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         // The key on the 1 key, named after the modifiers held.
         let one = |key, pressed| egui::Event::Key { key, physical_key: Some(Num1), pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         let shift_one = || vec![vec![key(ShiftLeft, true)], vec![one(Exclamationmark, true)], vec![key(ShiftLeft, false)], vec![one(Num1, false)]];
@@ -7859,10 +7563,7 @@ mod tests {
                 cfg!(windows).then_some("ControlLeft"),
             ),
         ] {
-            let ctx = test_context();
-            let mut app = test_app();
-            app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(6) });
-            settings_pass(&ctx, &mut app, Vec::new());
+            let (ctx, mut app) = waiting_for_a_key(6);
             for events in frames {
                 settings_pass(&ctx, &mut app, events);
             }
@@ -7873,7 +7574,7 @@ mod tests {
         // Shift pressed before the wait began, held until it repeats, then let go: not taken.
         let ctx = test_context();
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: None });
+        app.settings = settings_on(SettingsPage::Hotkeys);
         settings_pass(&ctx, &mut app, vec![key(ShiftLeft, true)]);
         app.settings.as_mut().unwrap().capturing = Some(6);
         settings_pass(&ctx, &mut app, vec![key(ShiftLeft, true)]);
@@ -7890,42 +7591,12 @@ mod tests {
     fn clearing_a_waiting_hotkey_cancels_key_capture() {
         // The names column, and so where the × is, follows the language other tests change.
         let _settings = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = test_context();
-        let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(0) });
-        let frame = eframe::Frame::_new_kittest();
-        let mut clear_pos = None;
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| app.settings_dialog(ui.ctx(), &frame));
-            output.textures_delta.clear();
-            let mut shapes: Vec<egui::Shape> = output.shapes.into_iter().map(|c: egui::epaint::ClippedShape| c.shape).collect();
-            while let Some(shape) = shapes.pop() {
-                match shape {
-                    egui::Shape::Vec(inner) => shapes.extend(inner),
-                    egui::Shape::Text(t) if t.galley.text() == "×" => {
-                        let pos = t.pos + t.galley.rect.center().to_vec2();
-                        if clear_pos.is_none_or(|current: egui::Pos2| pos.y < current.y) {
-                            clear_pos = Some(pos);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let pos = clear_pos.expect("clear button visible");
-        settings_pass(
-            &ctx,
-            &mut app,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
-            ],
-        );
+        let (ctx, mut app) = waiting_for_a_key(0);
+        settings_pass(&ctx, &mut app, Vec::new());
+        let texts = texts(&flat(settings_pass(&ctx, &mut app, Vec::new())));
+        let clear = texts.iter().filter(|(text, _)| text == "×").map(|(_, rect)| rect.center());
+        let pos = clear.min_by(|a, b| a.y.total_cmp(&b.y)).expect("clear button visible");
+        settings_pass(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(pos, true), button(pos, false)]);
         let dialog = app.settings.as_ref().unwrap();
         assert_eq!(dialog.draft.hotkeys.record, None);
         assert_eq!(dialog.capturing, None);
@@ -7970,8 +7641,7 @@ mod tests {
 
     #[test]
     fn both_combinations_of_an_action_are_registered_once_each() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut hotkeys = Hotkeys::default();
         hotkeys.second.record = Some("F9".into());
         hotkeys.push_to_talk = Some("F10".into());
@@ -7991,18 +7661,13 @@ mod tests {
             ]
         );
         assert!(matches!(actions[..], [Action::ToggleRecording, Action::ToggleRecording, Action::TogglePause, Action::Talk(0, _), Action::Talk(1, _)]));
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_second_combination_is_added_and_moves_up_when_the_first_is_cleared() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-        let ctx = test_context();
-        let mut app = test_app();
         // + was clicked on the first row: its second combination waits for a key (row 7).
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::Hotkeys, capturing: Some(7) });
-        settings_pass(&ctx, &mut app, Vec::new());
+        let (ctx, mut app) = waiting_for_a_key(7);
         settings_pass(&ctx, &mut app, vec![key(egui::Key::F9, true)]);
         let dialog = app.settings.as_ref().unwrap();
         assert_eq!((dialog.draft.hotkeys.record.as_deref(), dialog.draft.hotkeys.second.record.as_deref()), (Some("Ctrl+Alt+R"), Some("F9")));
@@ -8040,7 +7705,7 @@ mod tests {
     fn the_tray_does_not_start_a_session_while_settings_is_open() {
         let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = test_app();
-        app.settings = Some(SettingsDialog { draft: Config::default(), page: SettingsPage::General, capturing: None });
+        app.settings = settings_on(SettingsPage::General);
         app.tray_commands.lock().unwrap().push(TrayCommand::ToggleRecording);
         app.poll(&test_context());
         let status = app.status.as_ref().expect("a status");
@@ -8049,28 +7714,16 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_tray_keeps_the_minimized_window_on_the_taskbar() {
-        let ctx = test_context();
-        let mut app = test_app();
-        app.config.minimize_to_tray = true;
-        let mut input = egui::RawInput::default();
-        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
-        let mut output = ctx.run_ui(input, |ui| app.poll(ui.ctx()));
-        output.textures_delta.clear(); // No renderer in this test.
-        assert!(!app.hidden, "without a tray icon, minimizing must keep the taskbar button");
-    }
-
-    #[test]
-    fn turning_off_minimize_to_tray_restores_a_hidden_taskbar_button() {
-        let ctx = test_context();
-        let mut app = test_app();
-        app.config.minimize_to_tray = false;
-        app.hidden = true;
-        let mut input = egui::RawInput::default();
-        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
-        let mut output = ctx.run_ui(input, |ui| app.poll(ui.ctx()));
-        output.textures_delta.clear(); // No renderer in this test.
-        assert!(!app.hidden, "the taskbar button stays hidden after the option is turned off");
+    fn a_minimized_window_is_on_the_taskbar_without_a_tray_icon_or_with_the_option_off() {
+        for (minimize_to_tray, hidden) in [(true, false), (false, true)] {
+            let mut app = test_app();
+            (app.config.minimize_to_tray, app.hidden) = (minimize_to_tray, hidden);
+            let mut input = egui::RawInput::default();
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+            let mut output = test_context().run_ui(input, |ui| app.poll(ui.ctx()));
+            output.textures_delta.clear(); // No renderer in this test.
+            assert!(!app.hidden, "no taskbar button, with Minimize to the system tray: {minimize_to_tray}");
+        }
     }
 
     #[test]
@@ -8082,41 +7735,19 @@ mod tests {
         assert!(!closes_to_tray(true, true, false, true), "Exit in the exit dialog quits");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn closing_with_close_to_tray_and_no_tray_icon_still_asks_while_recording() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut app = test_app();
-        app.config.close_to_tray = true;
-        app.rec = RecState::Active {
-            session: Session::start(SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None }, None).unwrap(),
-            mixer: None,
-            recording: Some(Recording),
-            replay: true,
-        };
-        let mut input = egui::RawInput::default();
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        let mut output = test_context().run_ui(input, |ui| app.ask_before_exit(ui.ctx()));
-        output.textures_delta.clear(); // no renderer
-        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
-        assert!(app.exit_dialog, "without a tray icon the window must still ask before quitting");
-        assert!(!app.closed_to_tray);
-    }
-
     #[test]
     fn outputs_named_in_the_same_second_get_different_names() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-names-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let TestDir(dir) = &TestDir::new("names");
+        std::fs::create_dir_all(dir).unwrap();
         let name = |n: &str| dir.join(n);
         let named = Mutex::default();
-        assert_eq!(unused_name(&dir, "Replay 1", "mp4", &named), name("Replay 1.mp4"));
+        assert_eq!(unused_name(dir, "Replay 1", "mp4", &named), name("Replay 1.mp4"));
         // The first is still being written in the background: its name is taken anyway.
-        assert_eq!(unused_name(&dir, "Replay 1", "mp4", &named), name("Replay 1 (2).mp4"));
+        assert_eq!(unused_name(dir, "Replay 1", "mp4", &named), name("Replay 1 (2).mp4"));
         // Files from another run.
         std::fs::write(name("Replay 1.mp4"), b"").unwrap();
         std::fs::write(name("Replay 1 (2).mp4"), b"").unwrap();
-        assert_eq!(unused_name(&dir, "Replay 1", "mp4", &Mutex::default()), name("Replay 1 (3).mp4"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(unused_name(dir, "Replay 1", "mp4", &Mutex::default()), name("Replay 1 (3).mp4"));
     }
 
     #[test]
@@ -8173,42 +7804,37 @@ mod tests {
 
     #[test]
     fn the_microphone_is_turned_on_from_the_mixer() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         for language in Language::ALL {
             i18n::set(language);
             let ctx = test_context();
             let off = tr!("Desactivado", "Off");
-            let texts = |app: &mut App, width: f32| {
+            let channels = |app: &mut App, width: f32| {
                 let shapes = dialog_shapes(&ctx, |ctx| {
                     egui::Area::new(egui::Id::unique("mixer")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
                         ui.set_width(width);
                         app.mixer_channels(ui);
                     });
                 });
-                let texts = shapes.iter().filter_map(|s| match s {
-                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), s.visual_bounding_rect())),
-                    _ => None,
-                });
-                texts.collect::<Vec<_>>()
+                texts(&shapes)
             };
             let mut app = test_app();
             // The dock's width in the smallest window (900 points), less its margins.
-            let drawn = texts(&mut app, 370.0);
+            let drawn = channels(&mut app, 370.0);
             let rect = |text: &str| drawn.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{language:?}: {text} not drawn")).1;
             // Its name, "Off" and the switch, in the row's last 36 points.
             assert!(rect(microphone()).max.x < rect(off).min.x && rect(off).max.x < 370.0 - SWITCH.x, "{language:?}: the texts overlap");
             // On, it is a channel like the others, with the volume in dB instead.
             app.mic = Some(Input::idle(InputKind::Microphone));
-            let drawn = texts(&mut app, 370.0);
+            let drawn = channels(&mut app, 370.0);
             assert!(!drawn.iter().any(|(t, _)| t == off), "{language:?}: still said to be off");
             assert!(drawn.iter().any(|(t, _)| t == microphone()) && drawn.iter().any(|(t, _)| t == "0.0 dB"), "{language:?}: no channel");
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn three_channels_fit_in_the_mixer_without_scrolling() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let _language = TestLanguage::set(Language::Spanish);
         let mut app = test_app();
         app.config.app_audio = Some("game.exe".into());
         (app.system, app.mic, app.app_audio) = (Some(Input::idle(InputKind::System)), Some(Input::idle(InputKind::Microphone)), Some(Input::idle(InputKind::Application(1))));
@@ -8225,14 +7851,7 @@ mod tests {
                 });
             });
         });
-        i18n::set(Language::Spanish);
         assert!(height <= 0.5, "{height} points too tall");
-    }
-
-    #[test]
-    fn mute_silences_regardless_of_volume() {
-        assert_eq!(channel_gain(1.0, true), 0.0);
-        assert_eq!(channel_gain(0.5, true), 0.0);
     }
 
     #[test]
@@ -8321,9 +7940,6 @@ mod tests {
             });
             (rect, handle.unwrap_or(f32::NAN))
         };
-        fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
-        }
         fn click(frame: &mut impl FnMut(Vec<egui::Event>, &mut f32) -> (Rect, f32), pos: egui::Pos2, volume: &mut f32) {
             frame(vec![egui::Event::PointerMoved(pos)], volume);
             frame(vec![button(pos, true)], volume);
@@ -8366,13 +7982,12 @@ mod tests {
         assert_eq!(volume, 1.0, "a double click goes back to 100 %");
 
         // Reached with Tab, the right arrow steps it up.
-        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        let right = key(egui::Key::ArrowRight);
-        frame(vec![key(egui::Key::Tab)], &mut volume);
+        let right = key(egui::Key::ArrowRight, true);
+        frame(vec![key(egui::Key::Tab, true)], &mut volume);
         frame(vec![right.clone()], &mut volume);
         frame(vec![right], &mut volume);
         assert!((volume - 1.1).abs() < 1e-4, "two steps up: {volume}");
-        let left = key(egui::Key::ArrowLeft);
+        let left = key(egui::Key::ArrowLeft, true);
         frame(vec![left.clone()], &mut volume);
         frame(vec![left], &mut volume);
         assert_eq!(volume, 1.0, "two steps down again: exactly 100 %");
@@ -8390,10 +8005,7 @@ mod tests {
 
     /// The same for one pass, which `events` come in.
     fn read_pass(ctx: &egui::Context, events: Vec<egui::Event>, draw: impl FnMut(&mut egui::Ui)) -> Vec<(egui::accesskit::NodeId, String, egui::accesskit::Node)> {
-        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, 800.0)));
-        let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, draw);
-        output.textures_delta.clear(); // no renderer
-        let nodes = output.platform_output.accesskit_update.expect("a tree").nodes;
+        let nodes = pass(ctx, vec2(1180.0, 800.0), events, draw).platform_output.accesskit_update.expect("a tree").nodes;
         let own = |node: &egui::accesskit::Node| node.label().or(node.value().filter(|_| node.role() == egui::Role::Label)).unwrap_or_default().to_owned();
         let name = |node: &egui::accesskit::Node| match node.labelled_by() {
             [] => own(node),
@@ -8434,8 +8046,7 @@ mod tests {
     #[test]
     fn a_screen_reader_has_a_name_for_every_control() {
         use egui::accesskit::{Action, Live};
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut read = Vec::new();
         for page in [None, Some(SettingsPage::General), Some(SettingsPage::Recording), Some(SettingsPage::Audio), Some(SettingsPage::Hotkeys)] {
             let mut app = test_app();
@@ -8473,24 +8084,19 @@ mod tests {
         find(egui::Role::Button, "Save Replay: Press a combination…");
         find(egui::Role::Link, "Show in folder");
         assert_eq!(find(egui::Role::Label, "Recording saved: rec.mp4").live(), Some(Live::Polite));
-        i18n::set(Language::Spanish);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_screen_reader_is_not_told_the_time_with_the_stop_button() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
-        // No such window: a session with nothing to capture.
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        app.rec = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
+        app.rec = nothing_captured(true, false);
         let read = read_window(&test_context(), &mut app);
         for (name, hint) in [("Stop Recording", "(Ctrl+Alt+R)"), ("Pause Recording", "(Ctrl+Alt+P)")] {
             let button = read.iter().find(|(_, n, node)| n == name && node.role() == egui::Role::Button);
             assert_eq!(button.unwrap_or_else(|| panic!("no {name}")).2.description(), Some(hint));
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -8515,8 +8121,7 @@ mod tests {
 
     #[test]
     fn a_dialog_takes_the_focus_only_when_it_is_read_aloud() {
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         for (first, title) in [("Hotkeys", "Settings"), ("Close", "New version available"), ("Close", "Diagnostics"), ("Keep Recording", "Exit while recording?")] {
             let mut app = test_app();
             match first {
@@ -8536,14 +8141,12 @@ mod tests {
             drawn(&ctx, vec2(1180.0, 800.0), |ui| eframe::App::ui(&mut app, ui, &mut frame));
             assert_eq!(ctx.memory(|m| m.focused()), None, "{first}");
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_screen_reader_cannot_use_what_is_behind_a_dialog() {
         use egui::accesskit::{Action, ActionData};
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         app.system = Some(Input::idle(InputKind::System));
         let ctx = test_context();
@@ -8563,34 +8166,28 @@ mod tests {
         let read = read_window(&ctx, &mut app);
         ask_window(&ctx, &mut app, vec![request(&read, Action::Click, "Recording", None)]);
         assert!(app.settings.as_ref().unwrap().page == SettingsPage::Recording);
-        i18n::set(Language::Spanish);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_screen_reader_cannot_change_a_setting_locked_while_recording() {
         use egui::accesskit::{Action, ActionData};
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         app.settings = settings_on(SettingsPage::Recording);
         let ctx = test_context();
-        let opts = SessionOptions { source: SourceId::Window(0), fps: 30, cursor: false, preview_fps: 5, record: None };
-        let recording = RecState::Active { session: Session::start(opts, None).unwrap(), mixer: None, recording: Some(Recording), replay: false };
-        for (rec, expected) in [(recording, Config::default().replay_seconds), (RecState::Idle, 60)] {
+        for (rec, expected) in [(nothing_captured(true, false), Config::default().replay_seconds), (RecState::Idle, 60)] {
             app.rec = rec;
             let read = read_window(&ctx, &mut app);
             ask_window(&ctx, &mut app, vec![request(&read, Action::SetValue, "Maximum Replay Time", Some(ActionData::NumericValue(60.0)))]);
             assert_eq!(app.settings.as_ref().unwrap().draft.replay_seconds, expected);
         }
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn a_screen_reader_is_told_that_an_update_downloads() {
         use egui::accesskit::Live;
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         let installer = Some(update::Installer { url: String::new(), sha256: String::new() });
         (app.update, app.update_dialog) = (Some(update::Release { version: "99.0.0".into(), installer }), true);
@@ -8601,35 +8198,30 @@ mod tests {
         let read = read_window(&ctx, &mut app);
         let button = &read.iter().find(|(_, name, _)| name == "Downloading…").expect("the button").2;
         assert_eq!(button.live(), Some(Live::Polite));
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn cancelling_a_hotkey_leaves_a_screen_reader_on_it() {
         use egui::accesskit::Action;
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         app.settings = settings_on(SettingsPage::Hotkeys);
         let ctx = test_context();
         let read = read_window(&ctx, &mut app);
         ask_window(&ctx, &mut app, vec![request(&read, Action::Click, "Start / Stop Recording: Ctrl+Alt+R", None)]);
         read_window(&ctx, &mut app);
-        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        ask_window(&ctx, &mut app, vec![escape]);
+        ask_window(&ctx, &mut app, vec![key(egui::Key::Escape, true)]);
         let read = read_window(&ctx, &mut app);
         assert_eq!(app.settings.as_ref().unwrap().capturing, None);
         let focused = ctx.memory(|m| m.focused()).expect("a focus").accesskit_id();
         assert!(read.iter().any(|(id, name, _)| *id == focused && name == "Start / Stop Recording: Ctrl+Alt+R"));
-        i18n::set(Language::Spanish);
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_screen_reader_says_a_window_to_add_once() {
         use egui::accesskit::Action;
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         let ctx = test_context();
         let mut read = read_window(&ctx, &mut app);
@@ -8641,14 +8233,12 @@ mod tests {
         }
         let window = &read.iter().find(|(_, name, _)| name == "Notes").expect("the window").2;
         assert_eq!(window.description(), None);
-        i18n::set(Language::Spanish);
     }
 
     #[test]
     fn asking_for_another_hotkey_leaves_a_screen_reader_on_it() {
         use egui::accesskit::Action;
-        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
-        i18n::set(Language::English);
+        let _language = TestLanguage::set(Language::English);
         let mut app = test_app();
         app.settings = settings_on(SettingsPage::Hotkeys);
         let ctx = test_context();
@@ -8658,7 +8248,6 @@ mod tests {
         assert_eq!(app.settings.as_ref().unwrap().capturing, Some(HOTKEY_ACTIONS));
         let focused = ctx.memory(|m| m.focused()).expect("a focus").accesskit_id();
         assert!(read.iter().any(|(id, name, _)| *id == focused && name == "Start / Stop Recording: Press a combination…"));
-        i18n::set(Language::Spanish);
     }
 
     #[test]
@@ -8694,7 +8283,8 @@ mod tests {
     }
 
     #[test]
-    fn volume_uses_a_squared_curve() {
+    fn volume_uses_a_squared_curve_and_mute_silences_it() {
+        assert_eq!((channel_gain(1.0, true), channel_gain(0.5, true)), (0.0, 0.0));
         assert_eq!(channel_gain(1.0, false), 1.0);
         assert_eq!(channel_gain(0.5, false), 0.25);
         assert_eq!(channel_gain(0.0, false), 0.0);

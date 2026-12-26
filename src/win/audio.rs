@@ -30,7 +30,7 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
         Ok(collection.into_iter().flatten().filter_map(read).collect())
     };
     // COM is initialized per thread; keep it off the UI thread.
-    thread::spawn(move || list().map_err(|e| e.to_string())).join().ok().and_then(Result::ok).unwrap_or_default()
+    thread::spawn(move || list().ok()).join().ok().flatten().unwrap_or_default()
 }
 
 /// Captures until asked to stop. An input on the default device follows it: when Windows

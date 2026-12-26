@@ -11,20 +11,20 @@
 //! place chroma at the left column (H.264's default), half a pixel from where the average
 //! belongs, which does not show.
 
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_10_0, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_FORMAT_SUPPORT_TEXTURE2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_FORMAT_SUPPORT_RENDER_TARGET, D3D11_FORMAT_SUPPORT_TEXTURE2D,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RENDER_TARGET_VIEW_DESC_0,
-    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader,
+    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV, D3D11_TEXTURE2D_DESC,
+    D3D11_VIEWPORT, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
 };
 use windows::core::{Interface, Result};
 
-use super::preview::Smaller;
+use super::preview::{Smaller, create_shaders, made, make_staging, texture_desc};
 
 /// What the shaders compute (see `luma` and `chroma` below for the same in Rust). Each pixel is
 /// read as its 8-bit values; the coefficients are BT.709's in 16-bit fixed point, the chroma ones
@@ -252,21 +252,14 @@ impl Shaders {
     }
 
     fn reading(device: &ID3D11Device, canvas: &ID3D11Texture2D, size: (u32, u32)) -> Result<Self> {
-        if unsafe { device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_10_0.0 {
-            return Err(windows::core::Error::empty());
-        }
-        let (mut vs, mut luma, mut chroma, mut view) = (None, None, None, None);
+        let (vs, luma) = create_shaders(device, LUMA)?;
+        let (mut chroma, mut view) = (None, None);
         unsafe {
-            device.CreateVertexShader(super::preview::VS, None, Some(&mut vs))?;
-            device.CreatePixelShader(LUMA, None, Some(&mut luma))?;
             device.CreatePixelShader(CHROMA, None, Some(&mut chroma))?;
             device.CreateShaderResourceView(canvas, None, Some(&mut view))?;
         }
         let context = unsafe { device.GetImmediateContext()? };
         let lock = context.cast()?;
-        fn made<T>(o: Option<T>) -> Result<T> {
-            o.ok_or_else(windows::core::Error::empty)
-        }
         Ok(Self { context, lock, vs: made(vs)?, luma: made(luma)?, chroma: made(chroma)?, canvas: made(view)?, size, smaller: None })
     }
 
@@ -348,18 +341,7 @@ fn draws_right(device: &ID3D11Device) -> bool {
 /// A `size` texture: a picture to read (BGRA, with its pixels), or NV12 to draw into.
 pub(super) fn texture(device: &ID3D11Device, (width, height): (u32, u32), format: DXGI_FORMAT, pixels: Option<&[u8]>) -> Result<ID3D11Texture2D> {
     let bind = if pixels.is_some() { D3D11_BIND_SHADER_RESOURCE } else { windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET };
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: bind.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
+    let desc = D3D11_TEXTURE2D_DESC { BindFlags: bind.0 as u32, ..texture_desc((width, height), format) };
     let data = pixels.map(|p| D3D11_SUBRESOURCE_DATA { pSysMem: p.as_ptr().cast(), SysMemPitch: width * 4, SysMemSlicePitch: 0 });
     let mut texture = None;
     unsafe { device.CreateTexture2D(&desc, data.as_ref().map(|d| d as *const _), Some(&mut texture))? };
@@ -368,21 +350,7 @@ pub(super) fn texture(device: &ID3D11Device, (width, height): (u32, u32), format
 
 /// The bytes of an NV12 texture, as `nv12` lays them out.
 pub(super) fn read(device: &ID3D11Device, texture: &ID3D11Texture2D, (width, height): (u32, u32)) -> Result<Vec<u8>> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
-    };
-    let mut staging = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-    let staging = staging.ok_or_else(windows::core::Error::empty)?;
+    let staging = make_staging(device, (width, height), DXGI_FORMAT_NV12)?;
     let context = unsafe { device.GetImmediateContext()? };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
@@ -414,39 +382,13 @@ pub(super) fn noise((width, height): (u32, u32)) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    use windows::core::{HRESULT, Interface, PCSTR, s, w};
-
-    type D3DCompile = unsafe extern "system" fn(*const c_void, usize, PCSTR, *const D3D_SHADER_MACRO, *mut c_void, PCSTR, PCSTR, u32, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
-
-    unsafe fn compile(library: HMODULE) -> Option<(Vec<u8>, Vec<u8>)> {
-        let function = unsafe { GetProcAddress(library, s!("D3DCompile"))? };
-        let d3d_compile: D3DCompile = unsafe { std::mem::transmute(function) };
-        let one = |entry: PCSTR| -> Option<Vec<u8>> {
-            let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
-            unsafe {
-                let r = d3d_compile(HLSL.as_ptr().cast(), HLSL.len(), PCSTR::null(), std::ptr::null(), std::ptr::null_mut(), entry, s!("ps_4_0"), 0, 0, &mut code, &mut errors);
-                if !errors.is_null() {
-                    let e = ID3DBlob::from_raw(errors);
-                    eprintln!("{}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())));
-                }
-                r.ok().ok()?;
-                let blob = ID3DBlob::from_raw(code);
-                Some(std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec())
-            }
-        };
-        Some((one(s!("luma"))?, one(s!("chroma"))?))
-    }
+    use super::super::preview::tests::compiled;
+    use windows::core::s;
 
     #[test]
     fn the_built_in_shaders_are_the_source_compiled() {
-        let library = unsafe { LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap() };
-        let compiled = unsafe { compile(library) };
-        let _ = unsafe { FreeLibrary(library) };
-        let (luma, chroma) = compiled.expect("the shaders compile");
+        let shaders = [(HLSL, s!("luma"), s!("ps_4_0")), (HLSL, s!("chroma"), s!("ps_4_0"))];
+        let [luma, chroma] = unsafe { compiled(shaders) };
         assert!(luma == LUMA && chroma == CHROMA, "LUMA and CHROMA must be HLSL compiled again");
     }
 
@@ -480,14 +422,10 @@ mod tests {
     /// The software device, and the graphics card where there is one (not on CI).
     fn devices() -> Vec<ID3D11Device> {
         use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
-        use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice};
+        use super::super::mf::tests::test_device;
         [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE]
             .into_iter()
-            .filter_map(|kind| {
-                let mut device = None;
-                unsafe { D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None).ok()? };
-                device
-            })
+            .filter_map(|kind| test_device(kind).ok()?)
             .collect()
     }
 

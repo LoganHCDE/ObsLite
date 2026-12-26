@@ -8,16 +8,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, ERROR_MOD_NOT_FOUND, LUID, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_VIDEO_COLOR,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_VIDEO_COLOR,
     D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, ID3D11DeviceContext, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -47,6 +47,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PCWSTR, Result, w};
 
 use super::nv12::{Planes, Shaders};
+use super::preview::{canvas_desc, texture_desc};
 use crate::fmp4::Format;
 use crate::i18n::tr;
 use crate::media::{Packet, TICKS_PER_SECOND};
@@ -108,7 +109,7 @@ struct Processor {
     processor: ID3D11VideoProcessor,
 }
 
-fn full_rect((w, h): (u32, u32)) -> RECT {
+pub(super) fn full_rect((w, h): (u32, u32)) -> RECT {
     RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }
 }
 
@@ -162,16 +163,8 @@ impl Processor {
     fn blit(&self, input: &ID3D11VideoProcessorInputView, output: &ID3D11VideoProcessorOutputView) -> Result<()> {
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
             pInputSurface: ManuallyDrop::new(Some(input.clone())),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
+            ..Default::default()
         };
         let result = unsafe { self.context.VideoProcessorBlt(&self.processor, output, 0, std::slice::from_ref(&stream)) };
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
@@ -291,18 +284,7 @@ impl Scaler {
             context.VideoProcessorSetStreamDestRect(p, 0, true, Some(&placed));
             context.VideoProcessorSetOutputBackgroundColor(p, false, &black);
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
+        let desc = canvas_desc(size);
         let mut copy = None;
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut copy))? };
         let copy = copy.expect("CreateTexture2D returned no texture");
@@ -321,16 +303,8 @@ impl Scaler {
 
 fn nv12_texture(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<ID3D11Texture2D> {
     let mut desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
+        ..texture_desc((w, h), DXGI_FORMAT_NV12)
     };
     let mut texture = None;
     // Older drivers do not know the video-encoder bind flag.
@@ -1006,7 +980,8 @@ unsafe fn software_encoders() -> Result<Vec<IMFActivate>> {
     }
 }
 
-unsafe fn take_activates(array: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+pub(super) unsafe fn take_activates(array: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+    // With no camera the array may be null, which a slice must never be.
     if array.is_null() {
         return Vec::new();
     }
@@ -1015,7 +990,7 @@ unsafe fn take_activates(array: *mut Option<IMFActivate>, count: u32) -> Vec<IMF
     list
 }
 
-fn string_attribute(activate: &IMFActivate, key: &GUID) -> Option<String> {
+pub(super) fn string_attribute(activate: &IMFActivate, key: &GUID) -> Option<String> {
     unsafe {
         let mut value = windows::core::PWSTR::null();
         let mut len = 0;
@@ -1043,12 +1018,7 @@ unsafe fn pull(mft: &IMFTransform, provides_samples: bool, copy: impl FnOnce(&[u
             sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
             Some(sample)
         };
-        let mut output = [MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: 0,
-            pSample: ManuallyDrop::new(sample),
-            dwStatus: 0,
-            pEvents: ManuallyDrop::new(None),
-        }];
+        let mut output = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(sample), ..Default::default() }];
         let mut status = 0;
         let result = mft.ProcessOutput(0, &mut output, &mut status);
         let sample = ManuallyDrop::take(&mut output[0].pSample);
@@ -1178,36 +1148,29 @@ impl Aac {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
         D3D11CreateDevice,
     };
     use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, IDXGIAdapter3};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    pub(crate) fn test_device(kind: D3D_DRIVER_TYPE) -> Result<Option<ID3D11Device>> {
+        let mut device = None;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        unsafe { D3D11CreateDevice(None, kind, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None)? };
+        Ok(device)
+    }
 
     /// A hardware D3D11 device and a BGRA canvas with its converter, or `None` without a GPU
     /// video processor (a CI runner, for one).
     unsafe fn gpu(size: (u32, u32)) -> Option<(ID3D11Device, ID3D11Texture2D, Converter)> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
-            let mut device = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None)
-                .ok()?;
-            let device = device?;
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: size.0,
-                Height: size.1,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
+            let device = test_device(D3D_DRIVER_TYPE_HARDWARE).ok()??;
+            let desc = canvas_desc(size);
             let mut canvas = None;
             device.CreateTexture2D(&desc, None, Some(&mut canvas)).ok()?;
             let canvas = canvas?;
@@ -1273,10 +1236,7 @@ pub mod tests {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             let media = Media::start().unwrap();
-            let mut device = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None).unwrap();
-            let device = device.unwrap();
+            let device = test_device(D3D_DRIVER_TYPE_WARP).unwrap().unwrap();
             let picture = super::super::nv12::noise(CANVAS);
             let canvas = super::super::nv12::texture(&device, CANVAS, DXGI_FORMAT_B8G8R8A8_UNORM, Some(&picture)).unwrap();
             if Processor::new(&device, CANVAS, SIZE).is_ok() {

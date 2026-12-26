@@ -433,8 +433,8 @@ fn full_box(kind: &[u8; 4], version: u8, body: &[u8]) -> Node {
     Node::Leaf(*kind, data)
 }
 
-/// Run-length entries of a sequence.
-fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
+/// A table of times, run-length encoded; version 1 if any is negative.
+fn time_table<T: PartialEq + Into<i64>>(kind: &[u8; 4], values: impl Iterator<Item = T>) -> Node {
     let mut out: Vec<(u32, T)> = Vec::new();
     for v in values {
         match out.last_mut() {
@@ -442,30 +442,23 @@ fn runs<T: PartialEq + Copy>(values: impl Iterator<Item = T>) -> Vec<(u32, T)> {
             _ => out.push((1, v)),
         }
     }
-    out
+    let mut body = (out.len() as u32).to_be_bytes().to_vec();
+    let mut signed = false;
+    for (count, value) in out {
+        let value = value.into();
+        signed |= value < 0;
+        body.extend_from_slice(&count.to_be_bytes());
+        body.extend_from_slice(&(value as u32).to_be_bytes());
+    }
+    full_box(kind, u8::from(signed), &body)
 }
 
 /// The sample tables that replace a track's empty ones.
 fn tables(track: &Track) -> Vec<Node> {
     let samples = &track.samples;
-    let mut nodes = Vec::new();
-    let mut body = Vec::new();
-    let stts = runs(samples.iter().map(|s| s.duration));
-    body.extend_from_slice(&(stts.len() as u32).to_be_bytes());
-    for (count, delta) in stts {
-        body.extend_from_slice(&count.to_be_bytes());
-        body.extend_from_slice(&delta.to_be_bytes());
-    }
-    nodes.push(full_box(b"stts", 0, &body));
-
+    let mut nodes = vec![time_table(b"stts", samples.iter().map(|s| s.duration))];
     if samples.iter().any(|s| s.offset != 0) {
-        let ctts = runs(samples.iter().map(|s| s.offset));
-        let mut body = (ctts.len() as u32).to_be_bytes().to_vec();
-        for (count, offset) in &ctts {
-            body.extend_from_slice(&count.to_be_bytes());
-            body.extend_from_slice(&(*offset as u32).to_be_bytes());
-        }
-        nodes.push(full_box(b"ctts", u8::from(ctts.iter().any(|(_, o)| *o < 0)), &body));
+        nodes.push(time_table(b"ctts", samples.iter().map(|s| s.offset)));
     }
 
     if samples.iter().any(|s| !s.sync) {
@@ -519,13 +512,12 @@ fn full_index(init: Vec<Node>, tracks: &[Track]) -> io::Result<Vec<u8>> {
     // Several audio tracks (each source, then the mix) are alternatives of each other, with the
     // last one, the mix, the default; one audio track is left as it is.
     let sound: Vec<usize> = init.iter().enumerate().filter(|(_, n)| is_sound(n)).map(|(i, _)| i).collect();
-    let alternatives = if sound.len() > 1 { sound.clone() } else { Vec::new() };
     for (i, node) in init.into_iter().enumerate() {
         match node {
             Node::Leaf(kind, _) if &kind == b"mvex" => {}
             Node::Container(kind, mut trak) if &kind == b"trak" => {
-                if alternatives.contains(&i) {
-                    set_alternative(&mut trak, Some(&i) == alternatives.last())?;
+                if sound.len() > 1 && sound.contains(&i) {
+                    set_alternative(&mut trak, Some(&i) == sound.last())?;
                 }
                 let track = traks.next().ok_or_else(|| invalid("track count"))?;
                 let media_scale = u64::from(timescale(leaf(children(&trak, b"mdia")?, b"mdhd")?)?.max(1));
@@ -575,42 +567,30 @@ fn set_alternative(trak: &mut [Node], enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn rebuild_trak(trak: Vec<Node>, track: &Track, duration: u64, in_movie: u64) -> io::Result<Vec<Node>> {
-    trak.into_iter()
-        .map(|node| match node {
-            Node::Leaf(kind, mut body) if &kind == b"tkhd" => {
-                set_duration(&mut body, 8, in_movie)?;
-                Ok(Node::Leaf(kind, body))
-            }
-            Node::Container(kind, mdia) if &kind == b"mdia" => Ok(Node::Container(
-                kind,
-                mdia.into_iter()
-                    .map(|node| match node {
-                        Node::Leaf(kind, mut body) if &kind == b"mdhd" => {
-                            set_duration(&mut body, 4, duration)?;
-                            Ok(Node::Leaf(kind, body))
+fn rebuild_trak(mut trak: Vec<Node>, track: &Track, duration: u64, in_movie: u64) -> io::Result<Vec<Node>> {
+    for node in &mut trak {
+        match node {
+            Node::Leaf(kind, body) if kind == b"tkhd" => set_duration(body, 8, in_movie)?,
+            Node::Container(kind, mdia) if kind == b"mdia" => {
+                for node in mdia {
+                    match node {
+                        Node::Leaf(kind, body) if kind == b"mdhd" => set_duration(body, 4, duration)?,
+                        Node::Container(kind, minf) if kind == b"minf" => {
+                            for node in minf {
+                                if let Node::Container(kind, stbl) = node && kind == b"stbl" {
+                                    stbl.retain(|n| matches!(n, Node::Leaf(k, _) if k == b"stsd"));
+                                    stbl.extend(tables(track));
+                                }
+                            }
                         }
-                        Node::Container(kind, minf) if &kind == b"minf" => Ok(Node::Container(
-                            kind,
-                            minf.into_iter()
-                                .map(|node| match node {
-                                    Node::Container(kind, stbl) if &kind == b"stbl" => {
-                                        let mut stbl: Vec<Node> =
-                                            stbl.into_iter().filter(|n| matches!(n, Node::Leaf(k, _) if k == b"stsd")).collect();
-                                        stbl.extend(tables(track));
-                                        Node::Container(kind, stbl)
-                                    }
-                                    other => other,
-                                })
-                                .collect(),
-                        )),
-                        other => Ok(other),
-                    })
-                    .collect::<io::Result<_>>()?,
-            )),
-            other => Ok(other),
-        })
-        .collect()
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(trak)
 }
 
 /// Makes everything between two boxes one box of data (`mdat`), which starts where the box at

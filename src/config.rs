@@ -78,13 +78,8 @@ const _: () = assert!((MAX_FRAME_WIDTH / 16) * (MAX_16_BY_9_HEIGHT / 16) <= MAX_
 const _: () = assert!(MAX_16_BY_9_HEIGHT * 16 / 9 == MAX_FRAME_WIDTH);
 
 /// The width of the 16:9 frame at `height`, even.
-fn sixteen_nine_width_uncapped(height: u32) -> u32 {
-    ((height as u64 * 16 / 9 + 1) as u32) & !1
-}
-
-/// The width of the 16:9 frame at `height`, even, and no wider than H.264 takes.
 fn sixteen_nine_width(height: u32) -> u32 {
-    sixteen_nine_width_uncapped(height).min(MAX_FRAME_WIDTH)
+    ((height as u64 * 16 / 9 + 1) as u32) & !1
 }
 
 /// The frame a source is recorded on: its own size, or, with Stretch to 16:9 on, the 16:9
@@ -93,16 +88,11 @@ fn sixteen_nine_width(height: u32) -> u32 {
 /// H.264 needs. A tall source would make the 16:9 frame exceed the macroblock budget, so
 /// it is scaled down proportionally to the tallest 16:9 frame that fits, 3840x2160.
 pub fn canvas_size(stretch: bool, source: (u32, u32)) -> (u32, u32) {
-    let height = (source.1 & !1).max(2);
-    if !stretch {
-        return ((source.0 & !1).max(2), height);
-    }
-    let source_w = (source.0 & !1).max(2);
-    // The 16:9 width at the source height, before the 3840 cap: a source wider than
-    // 3840 but narrower than 16:9 (a 4096x2560 display) is still stretched.
-    if sixteen_nine_width_uncapped(height) <= source_w {
-        // Already 16:9 or wider: the frame is the source itself.
-        return (source_w, height);
+    let (width, height) = ((source.0 & !1).max(2), (source.1 & !1).max(2));
+    // Not stretched, or already 16:9 or wider: the frame is the source itself. A source wider
+    // than 3840 but narrower than 16:9 (a 4096x2560 display) is still stretched.
+    if !stretch || sixteen_nine_width(height) <= width {
+        return (width, height);
     }
     // The frame is the 16:9 widening. A tall source would make it exceed the macroblock
     // budget, so scale it down proportionally: the height to the tallest that fits, the
@@ -399,7 +389,7 @@ pub struct Config {
     /// Why the settings file could not be read or kept aside at start (locked by another
     /// program, access denied): these are the defaults, and saving them would replace it.
     #[serde(skip)]
-    unreadable: Option<String>,
+    pub unreadable: Option<String>,
 }
 
 impl Default for Config {
@@ -539,12 +529,6 @@ impl Config {
         config
     }
 
-    /// Why the settings file could not be read or kept aside at start: the defaults are in
-    /// use and are not saved over it.
-    pub fn unreadable(&self) -> Option<&str> {
-        self.unreadable.as_deref()
-    }
-
     /// Writes the settings in use to `target`, for a backup or another copy of Tinycorder (as the
     /// `settings.json` next to a portable `tinycorder.exe`). A recording to repair stays with this
     /// copy, unless `target` is its own settings file.
@@ -682,13 +666,9 @@ fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     let new = new_file(path);
     let written = File::create(&new).and_then(|mut f| f.write_all(data).and_then(|()| crate::mp4::Storage::sync(&mut f)));
-    match written.and_then(|()| fs::rename(&new, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&new);
-            Err(e)
-        }
-    }
+    written.and_then(|()| fs::rename(&new, path)).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
 }
 
 /// The new file `write_replacing` writes first: one per process, as another tinycorder saving at the
@@ -714,16 +694,42 @@ fn try_lock(path: &Path) -> Option<File> {
     Some(file)
 }
 
+/// A folder for a test's files, deleted when the test ends.
+#[cfg(test)]
+pub struct TestDir(pub PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub fn new(name: &str) -> Self {
+        Self(std::env::temp_dir().join(format!("tinycorder-{name}-{}", std::process::id())))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let deleted = fs::remove_dir_all(&self.0);
+        assert!(deleted.is_ok() || std::thread::panicking(), "{deleted:?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A settings file, not there yet, in a folder of its own.
+    fn settings_in(name: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(name);
+        let path = dir.0.join("settings.json");
+        (dir, path)
+    }
+
     #[test]
     fn the_settings_of_the_former_name_are_brought_once() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-former-{}", std::process::id()));
-        let (former, path) = (dir.join("former").join("settings.json"), dir.join("new").join("settings.json"));
+        let dir = TestDir::new("former");
+        let (former, path) = (dir.0.join("former").join("settings.json"), dir.0.join("new").join("settings.json"));
         bring_settings(&former, &path);
-        assert!(!path.exists() && !dir.exists(), "nothing to bring, nothing made");
+        assert!(!path.exists() && !dir.0.exists(), "nothing to bring, nothing made");
 
         fs::create_dir_all(former.parent().unwrap()).unwrap();
         fs::write(&former, r#"{"fps": 30}"#).unwrap();
@@ -749,7 +755,6 @@ mod tests {
         fs::write(&path, r#"{"fps": 120}"#).unwrap();
         bring_settings(&former, &path);
         assert_eq!(Config::load_from(&path).fps, 120, "settings in use are not replaced");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn cut(path: &str) -> Vec<Unfinished> {
@@ -758,8 +763,7 @@ mod tests {
 
     #[test]
     fn another_instance_does_not_lose_the_recording_to_repair() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-two-{}", std::process::id()));
-        let file = dir.join("settings.json");
+        let (_dir, file) = settings_in("two");
         Config::default().save_to(&file).unwrap();
         let (mut first, mut second) = (Config::load_from(&file), Config::load_from(&file));
         // The second instance records; the first one is then closed, saving its settings.
@@ -768,7 +772,6 @@ mod tests {
         first.mic_volume = 0.5;
         first.save_to(&file).unwrap();
         let saved = Config::load_from(&file);
-        std::fs::remove_dir_all(&dir).unwrap();
         // If the second one now stops partway, its recording must still be repaired.
         assert_eq!(saved.unfinished, cut("rec.mp4"));
         assert_eq!(saved.mic_volume, 0.5);
@@ -776,8 +779,7 @@ mod tests {
 
     #[test]
     fn the_recordings_to_repair_of_two_instances_and_a_repair_are_saved() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-repair-{}", std::process::id()));
-        let file = dir.join("settings.json");
+        let (_dir, file) = settings_in("repair");
         let mut config = Config { unfinished: cut("cut.mp4"), ..Config::default() };
         config.save_to(&file).unwrap();
         // The first tinycorder repairs the recording cut short; another one records meanwhile.
@@ -800,9 +802,7 @@ mod tests {
         assert_eq!(Config::load_from(&file).unfinished, [cut("mine.mp4"), cut("other.mp4")].concat());
         second.recording_finished(Path::new("other.mp4"));
         second.save_to(&file).unwrap();
-        let saved = Config::load_from(&file).unfinished;
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(saved, cut("mine.mp4"));
+        assert_eq!(Config::load_from(&file).unfinished, cut("mine.mp4"));
     }
 
     #[test]
@@ -818,41 +818,38 @@ mod tests {
 
     #[test]
     fn settings_are_replaced_whole() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-settings-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (dir, path) = settings_in("settings");
         write_replacing(&path, b"old").unwrap();
         write_replacing(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "no temporary file left");
         // The new contents cannot be written (a folder is in the way): the old ones stay.
         fs::create_dir(new_file(&path)).unwrap();
         assert!(write_replacing(&path, b"lost").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new");
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_failed_save_does_not_forget_the_recording_before_a_retry() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-retry-save-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        let mut config = Config::default();
-        config.save_to(&path).unwrap();
-        config.unfinished = cut("rec.mp4");
-        // A directory in the way makes creating the temporary settings file fail.
-        fs::create_dir(new_file(&path)).unwrap();
-        assert!(config.save_to(&path).is_err());
-        assert_eq!(Config::load_from(&path).unfinished, []);
-        fs::remove_dir(new_file(&path)).unwrap();
-        config.save_to(&path).unwrap();
-        let saved = Config::load_from(&path).unfinished;
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(saved, cut("rec.mp4"));
+    fn a_failed_save_does_not_forget_a_recording_started_or_repaired_before_a_retry() {
+        let (_dir, path) = settings_in("retry-save");
+        for (before, now) in [(Vec::new(), cut("rec.mp4")), (cut("repaired.mp4"), Vec::new())] {
+            let mut config = Config { unfinished: before.clone(), ..Config::default() };
+            let _ = fs::remove_file(&path);
+            config.save_to(&path).unwrap();
+            config.unfinished = now.clone();
+            // A directory in the way makes creating the temporary settings file fail.
+            fs::create_dir(new_file(&path)).unwrap();
+            assert!(config.save_to(&path).is_err());
+            assert_eq!(Config::load_from(&path).unfinished, before);
+            fs::remove_dir(new_file(&path)).unwrap();
+            config.save_to(&path).unwrap();
+            assert_eq!(Config::load_from(&path).unfinished, now, "not saved on retry");
+        }
     }
 
     #[test]
     fn a_failed_save_does_not_replace_a_newer_recording_from_another_instance() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-retry-other-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("retry-other");
         let (mut first, mut second) = (Config::default(), Config::default());
         second.unfinished = cut("one.mp4");
         second.save_to(&path).unwrap();
@@ -862,26 +859,7 @@ mod tests {
         second.unfinished = cut("two.mp4");
         second.save_to(&path).unwrap();
         first.save_to(&path).unwrap();
-        let saved = Config::load_from(&path).unfinished;
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(saved, cut("two.mp4"));
-    }
-
-    #[test]
-    fn a_failed_save_retries_clearing_a_repaired_recording() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-retry-clear-{}", std::process::id()));
-        let path = dir.join("settings.json");
-        let mut config = Config { unfinished: cut("repaired.mp4"), ..Config::default() };
-        config.save_to(&path).unwrap();
-        config.unfinished = Vec::new();
-        fs::create_dir(new_file(&path)).unwrap();
-        assert!(config.save_to(&path).is_err());
-        assert_eq!(Config::load_from(&path).unfinished, cut("repaired.mp4"));
-        fs::remove_dir(new_file(&path)).unwrap();
-        config.save_to(&path).unwrap();
-        let saved = Config::load_from(&path).unfinished;
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(saved, [], "the repaired recording was restored instead of cleared on retry");
+        assert_eq!(Config::load_from(&path).unfinished, cut("two.mp4"));
     }
 
     #[test]
@@ -975,52 +953,39 @@ mod tests {
 
     #[test]
     fn an_unreadable_settings_file_is_kept_aside() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-bad-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (dir, path) = settings_in("bad");
         // A hand edit that left a missing quote.
         write_replacing(&path, br#"{"fps": 30, "output_dir": "D:\Videos}"#).unwrap();
-        let loaded = Config::load_from(&path);
-        let kept = fs::read(dir.join("settings.json.bad"));
-        let replaced = path.exists();
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(loaded.fps, Config::default().fps);
-        assert_eq!(kept.unwrap(), br#"{"fps": 30, "output_dir": "D:\Videos}"#, "the user's file would be overwritten with the defaults");
-        assert!(!replaced);
+        assert_eq!(Config::load_from(&path).fps, Config::default().fps);
+        let kept = fs::read(dir.0.join("settings.json.bad")).unwrap();
+        assert_eq!(kept, br#"{"fps": 30, "output_dir": "D:\Videos}"#, "the user's file would be overwritten with the defaults");
+        assert!(!path.exists());
     }
 
     #[test]
     fn a_failed_backup_does_not_replace_damaged_settings_with_defaults() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-backup-blocked-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("backup-blocked");
         let backup = path.with_extension("json.bad");
         let damaged = br#"{"fps": 30, "output_dir": "unfinished"#;
         write_replacing(&path, damaged).unwrap();
         // A directory at the backup path makes the rename fail on both platforms.
         fs::create_dir(&backup).unwrap();
         let mut loaded = Config::load_from(&path);
-        let warned = loaded.unreadable().is_some();
-        let blocked = loaded.save_to(&path);
-        let before = fs::read(&path).unwrap();
+        assert!(loaded.unreadable.is_some(), "the failure to preserve the settings was hidden");
+        assert!(loaded.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "saving lost the damaged file without keeping a backup");
         fs::remove_dir(&backup).unwrap();
         // Even after the obstruction goes away, this run has defaults, not the user's settings.
-        let after_unblock = loaded.save_to(&path);
-        let after = fs::read(&path).unwrap();
+        assert!(loaded.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "defaults overwrote the only copy of the damaged settings");
         let mut restarted = Config::load_from(&path);
-        let kept = fs::read(&backup);
-        let saved = restarted.save_to(&path);
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(before, damaged, "saving lost the damaged file without keeping a backup");
-        assert!(warned, "the failure to preserve the settings was hidden");
-        assert!(blocked.is_err() && after_unblock.is_err());
-        assert_eq!(after, damaged, "defaults overwrote the only copy of the damaged settings");
-        assert_eq!(kept.unwrap(), damaged);
-        assert!(restarted.unreadable().is_none() && saved.is_ok(), "the next start can keep the backup and save");
+        assert_eq!(fs::read(&backup).unwrap(), damaged);
+        assert!(restarted.unreadable.is_none() && restarted.save_to(&path).is_ok(), "the next start can keep the backup and save");
     }
 
     #[test]
     fn a_save_waits_until_damaged_settings_can_be_kept_aside() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-backup-retry-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("backup-retry");
         let backup = path.with_extension("json.bad");
         write_replacing(&path, br#"{"fps": 30}"#).unwrap();
         let mut loaded = Config::load_from(&path);
@@ -1028,18 +993,12 @@ mod tests {
         let damaged = br#"{"fps": 30,"#;
         fs::write(&path, damaged).unwrap();
         fs::create_dir(&backup).unwrap();
-        let blocked = loaded.save_to(&path);
-        let before = fs::read(&path).unwrap();
+        assert!(loaded.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged, "saving lost the damaged file without keeping a backup");
         fs::remove_dir(&backup).unwrap();
-        let retried = loaded.save_to(&path);
-        let kept = fs::read(&backup);
-        let saved = Config::load_from(&path);
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(before, damaged, "saving lost the damaged file without keeping a backup");
-        assert!(blocked.is_err());
-        assert!(retried.is_ok());
-        assert_eq!(kept.unwrap(), damaged);
-        assert_eq!(saved.fps, 30, "the retry saves the settings in use");
+        loaded.save_to(&path).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), damaged);
+        assert_eq!(Config::load_from(&path).fps, 30, "the retry saves the settings in use");
     }
 
     /// While it lives, its file cannot be read: another program holds it, letting others only
@@ -1080,8 +1039,7 @@ mod tests {
 
     #[test]
     fn a_settings_file_that_cannot_be_opened_is_not_replaced_by_the_defaults() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-locked-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("locked");
         write_replacing(&path, br#"{"fps": 30}"#).unwrap();
         let held = Unreadable::new(&path);
         let mut loaded = Config::load_from(&path);
@@ -1089,7 +1047,6 @@ mod tests {
         drop(held);
         let saved = loaded.save_to(&path);
         let on_disk = fs::read(&path);
-        fs::remove_dir_all(&dir).unwrap();
         if loaded.unreadable.is_none() && loaded.fps == 30 {
             return; // root
         }
@@ -1100,8 +1057,7 @@ mod tests {
 
     #[test]
     fn a_save_while_the_file_cannot_be_read_keeps_the_recording_to_repair() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-held-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("held");
         let mut config = Config { unfinished: cut("cut.mp4"), ..Config::default() };
         config.save_to(&path).unwrap();
         // A volume changed while another program holds the file: its recording is unknown.
@@ -1113,7 +1069,6 @@ mod tests {
         let on_disk = Config::load_from(&path);
         let retried = config.save_to(&path);
         let after_retry = Config::load_from(&path);
-        fs::remove_dir_all(&dir).unwrap();
         if readable {
             return; // root
         }
@@ -1125,71 +1080,59 @@ mod tests {
 
     #[test]
     fn exported_settings_next_to_the_executable_make_it_portable() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-portable-{}", std::process::id()));
-        let exe = dir.join("tinycorder.exe");
-        fs::create_dir_all(&dir).unwrap();
-        let without = portable(&exe);
+        let dir = TestDir::new("portable");
+        let exe = dir.0.join("tinycorder.exe");
+        fs::create_dir_all(&dir.0).unwrap();
+        assert_eq!(portable(&exe), None);
         // Exported there: the same settings, without the recording this copy has to repair.
         let mut config = Config { fps: 30, unfinished: cut("cut.mp4"), ..Config::default() };
-        let exported = config.export_to(&dir.join("settings.json"));
-        let found = portable(&exe);
-        let loaded = found.as_deref().map(Config::load_from);
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(exported.is_ok());
-        assert_eq!(without, None);
-        assert_eq!(found, Some(dir.join("settings.json")));
-        let loaded = loaded.unwrap();
+        config.export_to(&dir.0.join("settings.json")).unwrap();
+        let found = portable(&exe).unwrap();
+        assert_eq!(found, dir.0.join("settings.json"));
+        let loaded = Config::load_from(&found);
         assert_eq!((loaded.fps, loaded.unfinished), (30, Vec::new()));
         assert_eq!(config.unfinished, cut("cut.mp4"), "taken from the copy in use");
     }
 
     #[test]
     fn exporting_to_a_folder_that_cannot_be_written_says_so() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-export-{}", std::process::id()));
+        let (_dir, path) = settings_in("export");
         // A folder where the file should go: it cannot be replaced by a file.
-        fs::create_dir_all(dir.join("settings.json")).unwrap();
-        let exported = Config::default().export_to(&dir.join("settings.json"));
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(exported.is_err());
+        fs::create_dir_all(&path).unwrap();
+        assert!(Config::default().export_to(&path).is_err());
     }
 
     #[test]
     fn exporting_over_the_settings_in_use_reports_failure_and_keeps_recovery_state() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-export-own-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("export-own");
         let mut config = Config { fps: 30, unfinished: cut("cut.mp4"), ..Config::default() };
         config.save_to(&path).unwrap();
         let before = fs::read(&path).unwrap();
         config.fps = 60;
         fs::create_dir(new_file(&path)).unwrap();
-        let failed = config.export_with_settings(&path, Some(&path));
-        let unchanged = fs::read(&path).unwrap();
+        assert!(config.export_with_settings(&path, Some(&path)).is_err(), "the status bar would report a successful export");
+        assert_eq!(fs::read(&path).unwrap(), before, "failed export replaced the settings");
         fs::remove_dir(new_file(&path)).unwrap();
-        let retried = config.export_with_settings(&path, Some(&path));
+        config.export_with_settings(&path, Some(&path)).unwrap();
         let saved = Config::load_from(&path);
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(failed.is_err(), "the status bar would report a successful export");
-        assert_eq!(unchanged, before, "failed export replaced the settings");
-        retried.unwrap();
-        assert_eq!(saved.fps, 60);
-        assert_eq!(saved.unfinished, cut("cut.mp4"));
+        assert_eq!((saved.fps, saved.unfinished), (60, cut("cut.mp4")));
     }
 
     #[test]
     fn exporting_through_a_path_alias_preserves_the_recording_to_repair() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-export-alias-{}", std::process::id()));
-        fs::create_dir_all(dir.join("nested")).unwrap();
-        let path = dir.join("settings.json");
-        let mut aliases = vec![dir.join("nested").join("..").join("settings.json")];
+        let dir = TestDir::new("export-alias");
+        fs::create_dir_all(dir.0.join("nested")).unwrap();
+        let path = dir.0.join("settings.json");
+        let mut aliases = vec![dir.0.join("nested").join("..").join("settings.json")];
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&dir, dir.join("alias")).unwrap();
-            aliases.push(dir.join("alias").join("settings.json"));
-            std::os::unix::fs::symlink(&path, dir.join("file-alias.json")).unwrap();
-            aliases.push(dir.join("file-alias.json"));
+            std::os::unix::fs::symlink(&dir.0, dir.0.join("alias")).unwrap();
+            aliases.push(dir.0.join("alias").join("settings.json"));
+            std::os::unix::fs::symlink(&path, dir.0.join("file-alias.json")).unwrap();
+            aliases.push(dir.0.join("file-alias.json"));
         }
         #[cfg(windows)]
-        aliases.push(dir.join("SETTINGS.JSON"));
+        aliases.push(dir.0.join("SETTINGS.JSON"));
         for target in aliases {
             let mut config = Config { fps: 30, unfinished: cut("cut.mp4"), ..Config::default() };
             config.save_to(&path).unwrap();
@@ -1202,22 +1145,21 @@ mod tests {
             assert_eq!(saved.fps, 60, "the alias reaches the settings in use");
             assert_eq!(saved.unfinished, cut("newer.mp4"), "recovery was lost through {}", target.display());
             assert_eq!(config.unfinished, saved.unfinished, "adopt the current recovery state as a normal save does");
-            let backup = dir.join("backup.json");
+            let backup = dir.0.join("backup.json");
             config.export_with_settings(&backup, Some(&path)).unwrap();
             assert!(Config::load_from(&backup).unfinished.is_empty(), "a separate export still leaves recovery with this copy");
         }
         #[cfg(unix)]
-        assert!(fs::symlink_metadata(dir.join("file-alias.json")).unwrap().file_type().is_symlink(), "a file alias is kept intact");
-        fs::remove_dir_all(dir).unwrap();
+        assert!(fs::symlink_metadata(dir.0.join("file-alias.json")).unwrap().file_type().is_symlink(), "a file alias is kept intact");
     }
 
     #[cfg(unix)]
     #[test]
     fn saving_through_a_linked_settings_file_keeps_the_link() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-linked-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("dotfiles")).unwrap();
-        let (link, kept) = (dir.join("settings.json"), dir.join("dotfiles").join("tinycorder.json"));
+        let dir = TestDir::new("linked");
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(dir.0.join("dotfiles")).unwrap();
+        let (link, kept) = (dir.0.join("settings.json"), dir.0.join("dotfiles").join("tinycorder.json"));
         fs::write(&kept, br#"{"fps": 30}"#).unwrap();
         std::os::unix::fs::symlink("dotfiles/tinycorder.json", &link).unwrap();
         let mut config = Config::load_from(&link);
@@ -1225,13 +1167,11 @@ mod tests {
         config.save_to(&link).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link became a plain file");
         assert_eq!(Config::load_from(&kept).fps, 60, "the file linked to has the new settings");
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn settings_edited_by_hand_stay_within_limits() {
-        let dir = std::env::temp_dir().join(format!("tinycorder-range-{}", std::process::id()));
-        let path = dir.join("settings.json");
+        let (_dir, path) = settings_in("range");
         let absolute = std::env::temp_dir().join("recordings");
         let load = |json: String| {
             write_replacing(&path, json.as_bytes()).unwrap();
@@ -1240,7 +1180,6 @@ mod tests {
         let wild = load(r#"{"replay_seconds": 86400, "fps": 0, "preview_fps": 0, "mic_volume": 5.0, "output_dir": ""}"#.to_owned());
         let huge = load(r#"{"replay_seconds": 1, "fps": 3000000000, "preview_fps": 240, "system_volume": -1.0, "output_dir": "videos"}"#.to_owned());
         let fine = load(serde_json::json!({"replay_seconds": 90, "fps": 30, "mic_volume": 0.5, "output_dir": absolute}).to_string());
-        fs::remove_dir_all(&dir).unwrap();
         // A day of video in memory, and recordings wherever tinycorder was started from.
         assert_eq!((wild.replay_seconds, wild.fps, wild.preview_fps, wild.mic_volume), (600, 1, 1, MAX_VOLUME));
         assert_eq!(wild.output_dir, Config::default().output_dir);
@@ -1250,16 +1189,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_fall_back_to_defaults() {
-        let c: Config = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
-        assert_eq!(c.fps, 30);
-        assert_eq!(c.quality, Quality::Medium);
-    }
-
-    #[test]
     fn settings_saved_with_a_utf8_bom_still_load() {
         let c = Config::parse("\u{feff}{\"fps\": 30}").expect("settings with a BOM are rejected");
-        assert_eq!(c.fps, 30);
+        assert_eq!((c.fps, c.quality), (30, Quality::Medium), "missing settings are the defaults");
     }
 
     #[test]

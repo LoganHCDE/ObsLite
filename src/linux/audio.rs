@@ -61,17 +61,15 @@ pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -
         (InputKind::System, None) => Some("@DEFAULT_MONITOR@".to_owned()),
         (InputKind::Microphone, None) => None,
     };
-    let pipeline = gst::parse::launch(&format!(
+    let pipeline = super::encoder::launch(&format!(
         "pulsesrc name=src client-name=tinycorder ! audioconvert ! audioresample \
          ! audio/x-raw,format=F32LE,layout=interleaved,rate={SAMPLE_RATE},channels={CHANNELS} \
          ! appsink name=sink sync=false"
-    ))?
-    .downcast::<gst::Pipeline>()
-    .map_err(|_| "not a pipeline")?;
+    ))?;
     if let (Some(device), Some(src)) = (device, pipeline.by_name("src")) {
         src.set_property("device", device);
     }
-    let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
+    let sink: gst_app::AppSink = super::encoder::by_name(&pipeline, "sink")?;
     super::encoder::play(&pipeline)?;
     let bus = pipeline.bus().ok_or("no bus")?;
     let mut result = Ok(());

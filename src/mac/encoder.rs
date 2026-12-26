@@ -47,6 +47,7 @@ use objc2_video_toolbox::{
 };
 
 use crate::fmp4::{Format, Mp4};
+use super::Picture;
 use crate::audio::{CHANNELS, SAMPLE_RATE};
 use crate::camera::{self, PixelRect, Place};
 use crate::i18n::tr;
@@ -75,23 +76,6 @@ pub struct EncoderSettings {
     pub audio_tracks: usize,
     /// Where the webcam goes, if there is one.
     pub overlay: Option<Place>,
-}
-
-/// A picture in GPU memory, held while the encoder may still read it.
-#[derive(Clone)]
-pub(super) struct Picture(pub(super) CFRetained<CVPixelBuffer>);
-// Pixel buffers may be read from any thread, and these are only read once made, with one
-// exception: `Composer::compose` sets the clean aperture on ScreenCaptureKit's own buffer and
-// removes it again after the transfer. That happens on the producer thread alone, and the
-// attachment is never read anywhere else (the encoder gets the composed copy).
-unsafe impl Send for Picture {}
-unsafe impl Sync for Picture {}
-
-/// A captured picture: rows of BGRA pixels `stride` bytes apart.
-pub struct FrameRef<'a> {
-    pub data: &'a [u8],
-    pub size: (u32, u32),
-    pub stride: usize,
 }
 
 /// A VideoToolbox session, used from the producer thread and the stopping one.
@@ -480,7 +464,7 @@ impl Composer {
             return Err(failed("crop", status));
         }
         if let Some((pixels, rect)) = overlay {
-            with_rows_mut(&out, |rows, stride| paste(rows, stride, rect, pixels)).ok_or_else(|| failed("webcam", 0))?;
+            with_rows_mut(&out, |rows, stride| camera::paste(rows, stride, rect, pixels)).ok_or_else(|| failed("webcam", 0))?;
         }
         Ok(Picture(out))
     }
@@ -610,16 +594,6 @@ fn produce_frames(inner: &Inner) {
         }
         inner.encoded.fetch_add(1, Ordering::Relaxed);
         n += 1;
-    }
-}
-
-/// Draws `pixels` (packed BGRA, `rect` sized) onto rows `stride` bytes apart.
-fn paste(rows: &mut [u8], stride: usize, rect: PixelRect, pixels: &[u8]) {
-    let (x, y, w, h) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
-    for row in 0..h {
-        let start = (y + row) * stride + x * 4;
-        let Some(dst) = rows.get_mut(start..start + w * 4) else { break };
-        dst.copy_from_slice(&pixels[row * w * 4..(row + 1) * w * 4]);
     }
 }
 
@@ -868,12 +842,7 @@ pub(super) mod tests {
             EncoderSettings { origin: (0, 0), input: (640, 480), output: (320, 240), fps: 30, bitrate: 1_000_000, audio_tracks: 0, overlay: Some(Place::default()) };
         let encoder = Encoder::new(settings, Arc::new(Clock::new()), Arc::new(AtomicBool::new(false)), Arc::default()).unwrap();
         // No picture yet: nothing to hand over.
-        let camera = camera::Camera::start_with(|shared, _| {
-            while !shared.stopped() {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Ok(())
-        }, true, None);
+        let camera = camera::Camera::idle();
         camera::first_overlay(&camera.shared, &encoder);
         assert!(encoder.inner.overlay.lock().unwrap().is_none());
         // One picture, kept as the newest: the encoder has it, scaled to its place, at once.
