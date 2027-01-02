@@ -276,7 +276,6 @@ impl NewFile {
 }
 
 /// A selected display that was disconnected.
-#[cfg(not(target_os = "linux"))]
 struct DisplayGone {
     /// Its `display_id`.
     id: String,
@@ -381,10 +380,8 @@ pub struct App {
     /// The selected window was closed: a new one of the same name is looked for.
     window_gone: Option<WindowGone>,
     /// The selected display was disconnected: it is looked for until it is back.
-    #[cfg(not(target_os = "linux"))]
     display_gone: Option<DisplayGone>,
     /// The selected display's `display_id`.
-    #[cfg(not(target_os = "linux"))]
     display_id: Option<String>,
     /// The one that came back, until its preview works: on macOS a capture that cannot start says so
     /// only a moment later.
@@ -582,9 +579,7 @@ impl App {
             chosen_before: None,
             #[cfg(target_os = "linux")]
             dialog_cancelled: false,
-            #[cfg(not(target_os = "linux"))]
             display_gone: None,
-            #[cfg(not(target_os = "linux"))]
             display_id: None,
             window_owner: None,
             #[cfg(target_os = "macos")]
@@ -922,10 +917,7 @@ impl App {
                 return false;
             }
             self.window_owner = None;
-            #[cfg(not(target_os = "linux"))]
-            {
-                (self.display_gone, self.display_id) = (None, None);
-            }
+            (self.display_gone, self.display_id) = (None, None);
             self.texture = None;
             self.restart_preview(ctx);
             if !self.on_saved_source() {
@@ -994,10 +986,7 @@ impl App {
         }
         self.selected = Some(id);
         (self.window_owner, self.window_gone) = (None, None);
-        #[cfg(not(target_os = "linux"))]
-        {
-            (self.display_gone, self.display_id) = (None, None);
-        }
+        (self.display_gone, self.display_id) = (None, None);
         #[cfg(target_os = "macos")]
         {
             (self.pick_pending, self.display_back) = (false, None);
@@ -1292,7 +1281,6 @@ impl App {
             self.restart_camera(ctx);
         }
         // Nobody saw the display go meanwhile, and one that is back has another handle.
-        #[cfg(not(target_os = "linux"))]
         if !self.config.camera_only() && matches!(self.selected, Some(SourceId::Monitor(m)) if !crate::platform::capture::display_connected(m)) {
             self.source_lost(source_gone().into());
             self.find_display();
@@ -1332,7 +1320,6 @@ impl App {
         if let SourceId::Window(w) = source {
             self.window_owner = capture::window_owner(w);
         }
-        #[cfg(not(target_os = "linux"))]
         if let SourceId::Monitor(m) = source
             && let Some(id) = crate::platform::capture::display_id(m)
         {
@@ -1435,7 +1422,6 @@ impl App {
             (self.preview, self.texture, self.texture_seq) = (None, None, None);
             return self.set_status(message, None, true);
         }
-        #[cfg(not(target_os = "linux"))]
         if matches!(self.selected, Some(SourceId::Monitor(m)) if !crate::platform::capture::display_connected(m)) {
             // One that stands in for the saved source stays that.
             let saved = self.on_saved_source();
@@ -1452,7 +1438,6 @@ impl App {
     /// Selects the display that was disconnected if it is back. A monitor on DisplayPort goes also
     /// when it is switched off or sleeps, and one on a dock or a KVM switch with it: a hotkey
     /// pressed later in a game recorded nothing.
-    #[cfg(not(target_os = "linux"))]
     fn find_display(&mut self) -> bool {
         use crate::platform::capture::{display_id, list_displays};
         let Some(gone) = &self.display_gone else { return false };
@@ -1486,7 +1471,6 @@ impl App {
     }
 
     /// Looks for the display that was disconnected every few seconds, and shows it once it is back.
-    #[cfg(not(target_os = "linux"))]
     fn follow_display(&mut self, ctx: &egui::Context) {
         const EVERY: Duration = Duration::from_secs(5);
         let now = Instant::now();
@@ -1550,11 +1534,9 @@ impl App {
         let before = (self.is_recording(), self.is_replaying());
         // Out of the way, so that an error found there after is this hotkey's.
         let shown = self.status.take();
-        #[cfg(not(target_os = "linux"))]
         let gone = self.display_gone.as_ref().map(|gone| gone.said.clone());
         self.handle(ctx, action);
         // The display it said was gone is back.
-        #[cfg(not(target_os = "linux"))]
         let shown = shown.filter(|s| self.display_gone.is_some() || Some(&s.text) != gone.as_ref());
         // Push-to-talk has a key after all.
         let shown = shown.filter(|s| self.talk_keyless || s.text != talk_without_a_key());
@@ -1803,7 +1785,6 @@ impl App {
             RecState::Idle => {}
         }
         self.wake(ctx, false);
-        #[cfg(not(target_os = "linux"))]
         self.find_display();
         if self.awaits_source {
             self.find_saved_source(ctx);
@@ -2529,7 +2510,6 @@ impl App {
         if self.window_gone.as_ref().is_some_and(|w| Instant::now() >= w.next) && self.preview.is_none() {
             self.restart_preview(ctx);
         }
-        #[cfg(not(target_os = "linux"))]
         self.follow_display(ctx);
         self.catch_up(ctx);
         self.camera_ended();
@@ -6265,9 +6245,7 @@ mod tests {
             chosen_before: None,
             #[cfg(target_os = "linux")]
             dialog_cancelled: false,
-            #[cfg(not(target_os = "linux"))]
             display_gone: None,
-            #[cfg(not(target_os = "linux"))]
             display_id: None,
             window_owner: None,
             #[cfg(target_os = "macos")]
@@ -8012,7 +7990,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_display_back_with_another_handle_is_the_source_again() {
         use crate::platform::capture::{display_id, list_displays};

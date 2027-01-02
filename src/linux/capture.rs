@@ -39,17 +39,32 @@ const MONITOR_GONE: Duration = Duration::from_secs(5);
 /// On X11 each monitor and window, read directly; then the portal's source, whose dialog lets the
 /// user choose a screen or window.
 pub fn list_sources() -> Vec<Source> {
-    let mut sources: Vec<Source> = x11::monitors()
+    let mut sources = list_displays();
+    sources.extend(x11::windows().into_iter().map(|(id, label)| Source { id: SourceId::Window(id as isize), label }));
+    sources.push(Source { id: SourceId::Portal, label: tr!("Pantalla o ventana", "Screen or window").to_owned() });
+    sources
+}
+
+/// The monitors of an X11 desktop; none on Wayland, where the portal offers them.
+pub fn list_displays() -> Vec<Source> {
+    x11::monitors()
         .into_iter()
         .enumerate()
         .map(|(i, m)| Source {
             id: SourceId::Monitor(m.id as isize),
             label: tr!("Pantalla {} ({}×{}) {}", "Display {} ({}×{}) {}", i + 1, m.width, m.height, m.name).trim_end().to_owned(),
         })
-        .collect();
-    sources.extend(x11::windows().into_iter().map(|(id, label)| Source { id: SourceId::Window(id as isize), label }));
-    sources.push(Source { id: SourceId::Portal, label: tr!("Pantalla o ventana", "Screen or window").to_owned() });
-    sources
+        .collect()
+}
+
+/// What tells an X11 monitor from any other, also once it is back: its output's name ("HDMI-1").
+pub fn display_id(monitor: isize) -> Option<String> {
+    x11::monitors().into_iter().find(|m| m.id as isize == monitor).map(|m| m.name).filter(|name| !name.is_empty())
+}
+
+/// Whether the X11 monitor is there. One that is turned off is not.
+pub fn display_connected(monitor: isize) -> bool {
+    x11::monitors().iter().any(|m| m.id as isize == monitor)
 }
 
 /// Whether the X11 window is still open.
