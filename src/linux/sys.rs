@@ -157,9 +157,15 @@ fn on_tmpfs(path: &Path) -> bool {
 /// Tells the desktop portals who we are. Outside a sandbox they cannot tell, and some (global
 /// shortcuts, for one) need to know. Inside Flatpak this fails harmlessly.
 pub fn register_app() {
+    // A desktop portal slow to start, or that hangs, must not keep the window from opening.
+    super::within(super::PORTAL_WAIT, || pollster::block_on(register()));
+}
+
+/// The same, before anything is asked of the portal: one that started again (an update, a crash) has
+/// forgotten it, and no longer takes it once something else was asked. One that knows refuses, harmlessly.
+pub async fn register() {
     if let Ok(id) = ashpd::AppID::try_from(super::APP_ID) {
-        // A desktop portal slow to start, or that hangs, must not keep the window from opening.
-        super::within(super::PORTAL_WAIT, || pollster::block_on(ashpd::register_host_app(id)));
+        let _ = ashpd::register_host_app(id).await;
     }
 }
 
@@ -176,6 +182,7 @@ pub fn notify(text: &str) {
     let text = text.to_owned();
     thread::spawn(move || {
         let _ = pollster::block_on(async move {
+            register().await;
             let proxy = ashpd::desktop::notification::NotificationProxy::new().await?;
             let notification = ashpd::desktop::notification::Notification::new("Tinycorder").body(text.as_str());
             proxy.add_notification("tinycorder-status", notification).await
@@ -203,6 +210,7 @@ fn open_with_portal(path: PathBuf, select: bool) {
     thread::spawn(move || {
         let Ok(file) = File::open(&path) else { return };
         let _ = pollster::block_on(async {
+            register().await;
             if select {
                 OpenDirectoryRequest::default().send(&file).await
             } else {
@@ -264,7 +272,10 @@ pub fn open_url(url: &str) {
     let Ok(uri) = ashpd::Uri::parse(url) else { return };
     // The desktop may take a moment or ask which application to use; not on the UI thread.
     thread::spawn(move || {
-        let _ = pollster::block_on(OpenFileRequest::default().send_uri(&uri));
+        let _ = pollster::block_on(async {
+            register().await;
+            OpenFileRequest::default().send_uri(&uri).await
+        });
     });
 }
 

@@ -22,6 +22,7 @@ static GRANTED: AtomicBool = AtomicBool::new(false);
 /// Access to the cameras (asking the user if needed), or `None` if there is none.
 fn open() -> Result<Option<OwnedFd>, String> {
     pollster::block_on(async {
+        super::sys::register().await;
         let camera = Camera::new().await?;
         camera.request_access(Default::default()).await?.response()?;
         GRANTED.store(true, Ordering::Relaxed);
@@ -35,7 +36,11 @@ fn open() -> Result<Option<OwnedFd>, String> {
 
 /// Another connection to the cameras, once the user has given access.
 fn connect() -> Result<OwnedFd, String> {
-    pollster::block_on(async { Camera::new().await?.open_pipe_wire_remote(Default::default()).await }).map_err(access_error)
+    pollster::block_on(async {
+        super::sys::register().await;
+        Camera::new().await?.open_pipe_wire_remote(Default::default()).await
+    })
+    .map_err(access_error)
 }
 
 /// What to tell the user when the portal gives no access. It answers "cancelled" both when

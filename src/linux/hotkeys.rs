@@ -298,6 +298,7 @@ enum Event {
 
 async fn listen(state: &State, generation: u64, shortcuts: &[NewShortcut], proposed: &[&'static str]) -> ashpd::Result<End> {
     let Ok(previous) = take_current_session(&state.session, &state.generation, generation) else { return Ok(End::Replaced) };
+    super::sys::register().await;
     if let Some(previous) = previous {
         let _ = previous.close().await;
     }

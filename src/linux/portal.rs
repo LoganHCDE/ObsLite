@@ -104,6 +104,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
     let ask = choosing();
     let token = if ask { None } else { remembered() };
     let result = pollster::block_on(async {
+        super::sys::register().await;
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(CreateSessionOptions::default()).await?;
         let closed = closed_signal(proxy.connection(), &session).await?;
