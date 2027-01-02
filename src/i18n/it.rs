@@ -68,6 +68,7 @@ pub const TEXT: &[(&str, &str)] = &[
     ("Mute / Unmute Microphone", "Silenzia / Riattiva microfono"),
     ("Push-to-Talk", "Premi per parlare"),
     ("Push-to-Talk has no key on the desktop: the microphone is always heard", "Premi per parlare non ha un tasto sul desktop: il microfono si sente sempre"),
+    ("No key on the desktop (OK in Settings tries again): {}", "Nessun tasto sul desktop (OK nelle Impostazioni riprova): {}"),
     ("Start / Stop Replay Buffer", "Avvia / Ferma buffer di replay"),
     ("Save Replay", "Salva replay"),
     (

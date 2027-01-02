@@ -2,7 +2,7 @@
 //! presses, so it owns the shortcuts: tinycorder proposes its combinations and the desktop may
 //! ask the user to confirm or change them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,6 +100,11 @@ struct State {
     unassigned: Mutex<Vec<usize>>,
     /// Wakes the listener of the newest binding when a newer one replaces it.
     waker: Mutex<Option<Waker>>,
+    /// The combinations proposed last, by id.
+    proposed: Mutex<HashMap<&'static str, String>>,
+    /// The shortcuts the desktop must forget before it takes their combination: changed since it
+    /// last took them, or left without a key.
+    changed: Mutex<HashSet<&'static str>>,
 }
 
 impl State {
@@ -134,6 +139,25 @@ impl State {
         }
         generation
     }
+}
+
+/// Notes the combinations about to be proposed, marking in `changed` those that differ from the
+/// last ones; returns the shortcuts proposed for the first time.
+fn note_proposals(proposed: &mut HashMap<&'static str, String>, changed: &mut HashSet<&'static str>, wanted: &[(&'static str, String)]) -> Vec<&'static str> {
+    // With none left nothing is bound, so the desktop forgets none: what it knows is remembered, or
+    // a key set again later would not count as changed.
+    if !wanted.is_empty() {
+        proposed.retain(|id, _| wanted.iter().any(|(wanted, _)| wanted == id));
+    }
+    let mut new = Vec::new();
+    for (id, trigger) in wanted {
+        match proposed.insert(id, trigger.clone()) {
+            Some(before) if before != *trigger => _ = changed.insert(id),
+            Some(_) => {}
+            None => new.push(*id),
+        }
+    }
+    new
 }
 
 /// Resolves once a newer binding replaced the listener of `generation`.
@@ -176,6 +200,8 @@ impl GlobalHotkeys {
                 error: Mutex::new(None),
                 unassigned: Mutex::new(Vec::new()),
                 waker: Mutex::new(None),
+                proposed: Mutex::default(),
+                changed: Mutex::default(),
             }),
         })
     }
@@ -187,15 +213,18 @@ impl GlobalHotkeys {
         let mut failed = Vec::new();
         let mut shortcuts = Vec::new();
         let mut proposed = Vec::new();
+        let mut wanted = Vec::new();
         for binding in bindings {
             match trigger(&binding.text) {
                 Some(trigger) => {
+                    wanted.push((binding.id, trigger.clone()));
                     shortcuts.push(NewShortcut::new(binding.id, binding.description.clone()).preferred_trigger(trigger.as_str()));
                     proposed.push(binding.id);
                 }
                 None => failed.push(binding.text.clone()),
             }
         }
+        let new = note_proposals(&mut self.state.proposed.lock().unwrap(), &mut self.state.changed.lock().unwrap(), &wanted);
         *self.state.ids.lock().unwrap() = bindings.iter().map(|b| b.id).collect();
         self.state.unassigned.lock().unwrap().clear();
         self.state.enabled.store(true, Ordering::Release);
@@ -208,7 +237,7 @@ impl GlobalHotkeys {
             let state = self.state.clone();
             thread::spawn(move || {
                 loop {
-                    match pollster::block_on(listen(&state, generation, &shortcuts, &proposed)) {
+                    match pollster::block_on(listen(&state, generation, &shortcuts, &proposed, &new)) {
                         Ok(End::Replaced) => return,
                         // The portal started again (an update, a crash) and knows nothing of them.
                         Ok(End::PortalRestarted) => thread::sleep(Duration::from_secs(2)),
@@ -296,12 +325,26 @@ enum Event {
     End(End),
 }
 
-async fn listen(state: &State, generation: u64, shortcuts: &[NewShortcut], proposed: &[&'static str]) -> ashpd::Result<End> {
+async fn listen(state: &State, generation: u64, shortcuts: &[NewShortcut], proposed: &[&'static str], new: &[&'static str]) -> ashpd::Result<End> {
     let Ok(previous) = take_current_session(&state.session, &state.generation, generation) else { return Ok(End::Replaced) };
     if let Some(previous) = previous {
         let _ = previous.close().await;
     }
     let portal = Portal::new().await?;
+    // KDE Plasma and GNOME keep the key a shortcut has, whatever is proposed for it later: the old one
+    // went on working and the new one did nothing. They forget those left out of a binding, and ask
+    // about them as new ones in the next. Those new now are left out too, to ask only once.
+    let changed = state.changed.lock().unwrap().clone();
+    if !changed.is_empty() {
+        let kept: Vec<_> = shortcuts.iter().zip(proposed).filter(|(_, id)| !changed.contains(*id) && !new.contains(id)).map(|(shortcut, _)| shortcut.clone()).collect();
+        let without = portal.create_session(CreateSessionOptions::default()).await?;
+        let forgot = portal.bind_shortcuts(&without, &kept, None, Default::default()).await.and_then(|request| request.response().map(drop));
+        let _ = without.close().await;
+        // A failure here is no reason to go without hotkeys: the next binding tries again.
+        if forgot.is_ok() {
+            state.changed.lock().unwrap().retain(|id| !changed.contains(id));
+        }
+    }
     let session = Arc::new(portal.create_session(CreateSessionOptions::default()).await?);
     {
         let mut stored = state.session.lock().unwrap();
@@ -329,6 +372,9 @@ async fn listen(state: &State, generation: u64, shortcuts: &[NewShortcut], propo
         // same lock order, so an older listener answered late cannot leave its indexes here.
         let ids = state.ids.lock().unwrap();
         if state.generation.load(Ordering::Acquire) == generation && !missing.is_empty() {
+            // Refused in KDE's dialog, it stays without a key and is never asked about again, unless
+            // it is forgotten first, as the next binding will.
+            state.changed.lock().unwrap().extend(&missing);
             *state.unassigned.lock().unwrap() = missing.iter().filter_map(|id| ids.iter().position(|known| known == id)).collect();
         }
     }
@@ -384,6 +430,8 @@ mod tests {
             error: Mutex::new(Some("previous portal request failed".into())),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            proposed: Mutex::default(),
+            changed: Mutex::default(),
         });
         let mut hotkeys = GlobalHotkeys { state };
         hotkeys.unbind();
@@ -428,6 +476,29 @@ mod tests {
         assert_eq!(trigger("Alt+PageUp").as_deref(), Some("ALT+Page_Up"));
         assert_eq!(trigger("Hyper+R"), None);
         assert_eq!(trigger(""), None);
+    }
+
+    #[test]
+    fn a_changed_combination_is_noticed() {
+        let (mut proposed, mut changed) = (HashMap::new(), HashSet::new());
+        let mut note = |wanted: &[(&'static str, &str)], changed: &mut HashSet<&'static str>| {
+            let wanted: Vec<_> = wanted.iter().map(|(id, key)| (*id, key.to_string())).collect();
+            note_proposals(&mut proposed, changed, &wanted)
+        };
+        assert_eq!(note(&[("record", "r"), ("pause", "p")], &mut changed), ["record", "pause"]);
+        assert!(note(&[("record", "r"), ("pause", "p")], &mut changed).is_empty());
+        assert!(changed.is_empty(), "the same keys again would ask the user again");
+        assert!(note(&[("record", "t"), ("pause", "p")], &mut changed).is_empty());
+        assert_eq!(changed, HashSet::from(["record"]));
+        changed.clear();
+        // Left out of a binding, the desktop forgets it: set again, it is new.
+        note(&[("record", "t")], &mut changed);
+        assert_eq!(note(&[("record", "t"), ("pause", "u")], &mut changed), ["pause"]);
+        assert!(changed.is_empty());
+        // With every key cleared nothing is bound, so the desktop still has the old ones.
+        note(&[], &mut changed);
+        assert!(note(&[("record", "y")], &mut changed).is_empty());
+        assert_eq!(changed, HashSet::from(["record"]));
     }
 
     #[test]
@@ -505,6 +576,8 @@ mod tests {
             error: Mutex::new(None),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            proposed: Mutex::default(),
+            changed: Mutex::default(),
         };
         let old = Arc::new(Woken(AtomicBool::new(false)));
         let current = Arc::new(Woken(AtomicBool::new(false)));
@@ -540,6 +613,8 @@ mod tests {
             error: Mutex::new(None),
             unassigned: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
+            proposed: Mutex::default(),
+            changed: Mutex::default(),
         };
         let woken = Arc::new(Woken(AtomicBool::new(false)));
         let waker = Waker::from(woken.clone());

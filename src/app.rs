@@ -2277,6 +2277,14 @@ impl App {
             self.set_push_to_talk(false);
             self.talk_keyless = true;
             self.set_status(talk_without_a_key(), None, true);
+        } else if !unassigned.is_empty() {
+            // Without a word, a hotkey refused in the desktop's dialog just did nothing.
+            let bindings = hotkey_bindings(&self.config.hotkeys).0;
+            let names: Vec<&str> = unassigned.iter().filter(|i| !talks.contains(i)).filter_map(|&i| bindings.get(i)).map(|b| b.description.as_str()).collect();
+            if !names.is_empty() {
+                let text = tr!("Sin tecla en el escritorio (Aceptar en Ajustes lo reintenta): {}", "No key on the desktop (OK in Settings tries again): {}", names.join(", "));
+                self.set_status(text, None, true);
+            }
         }
         if let Some(check) = &self.update_check {
             let result = match check.result.try_recv() {
