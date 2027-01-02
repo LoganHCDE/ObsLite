@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::os::windows::io::AsRawHandle;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use eframe::egui::epaint::text::Blob;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
+use windows::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, SetPriorityClass,
+};
 use windows_future::{AsyncOperationWithProgressCompletedHandler, IAsyncOperationWithProgress};
 
 use crate::app::NameFont;
@@ -26,6 +29,39 @@ pub fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
     }
+}
+
+/// Puts Tinycorder a step before the other programs while one lives, for the moment an encoder takes
+/// to start: beside a program that keeps every core busy, that took seconds. The whole program, as
+/// raising only the thread that starts it did not help.
+pub struct Ahead(());
+
+/// How many live, and whether they raised the priority: one the user chose is left alone.
+static AHEAD: Mutex<(u32, bool)> = Mutex::new((0, false));
+
+impl Ahead {
+    pub fn new() -> Self {
+        let (count, raised) = &mut *AHEAD.lock().unwrap();
+        *count += 1;
+        if *count == 1 {
+            *raised = priority() == NORMAL_PRIORITY_CLASS && unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) }.is_ok();
+        }
+        Self(())
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let (count, raised) = &mut *AHEAD.lock().unwrap();
+        *count -= 1;
+        if *count == 0 && *raised && priority() == ABOVE_NORMAL_PRIORITY_CLASS {
+            let _ = unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
+        }
+    }
+}
+
+fn priority() -> PROCESS_CREATION_FLAGS {
+    PROCESS_CREATION_FLAGS(unsafe { GetPriorityClass(GetCurrentProcess()) })
 }
 
 /// Moves the hidden window's top-left corner to `position` (desktop pixels), unless its title bar
@@ -1170,6 +1206,35 @@ fn system_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encoder_starts_before_other_programs_and_then_gives_way() {
+        use windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        // In a process of its own: the other tests start encoders meanwhile.
+        if std::env::var_os("TINYCORDER_ALONE").is_none() {
+            let name = "win::sys::tests::an_encoder_starts_before_other_programs_and_then_gives_way";
+            let mut alone = Command::new(std::env::current_exe().unwrap());
+            let out = alone.args(["--exact", name]).env("TINYCORDER_ALONE", "1").creation_flags(NORMAL_PRIORITY_CLASS.0).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            return assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+        let (first, second) = (Ahead::new(), Ahead::new());
+        assert_eq!(priority(), ABOVE_NORMAL_PRIORITY_CLASS);
+        drop(first);
+        assert_eq!(priority(), ABOVE_NORMAL_PRIORITY_CLASS);
+        drop(second);
+        assert_eq!(priority(), NORMAL_PRIORITY_CLASS);
+        // One chosen in Task Manager, before or meanwhile.
+        let choose = |class| unsafe { SetPriorityClass(GetCurrentProcess(), class) }.unwrap();
+        let ahead = Ahead::new();
+        choose(BELOW_NORMAL_PRIORITY_CLASS);
+        drop(ahead);
+        assert_eq!(priority(), BELOW_NORMAL_PRIORITY_CLASS);
+        let ahead = Ahead::new();
+        assert_eq!(priority(), BELOW_NORMAL_PRIORITY_CLASS);
+        drop(ahead);
+        assert_eq!(priority(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
 
     #[test]
     fn the_tray_keeps_the_window_minimized_but_out_of_alt_tab() {

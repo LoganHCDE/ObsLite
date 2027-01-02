@@ -271,8 +271,10 @@ impl Encoder {
         media: Media,
     ) -> Result<Self, String> {
         let fps = s.fps.max(1);
+        let ahead = super::sys::Ahead::new();
         let h264 = H264::new(device, s.output, fps, s.bitrate)
             .map_err(|e| tr!("no se pudo iniciar el codificador H.264: {}", "could not start the H.264 encoder: {}", e))?;
+        drop(ahead);
         let aacs = (0..s.audio_tracks).map(|_| Aac::new().map(Com)).collect::<windows::core::Result<Vec<_>>>().map_err(|e| e.to_string())?;
         let audio = (!aacs.is_empty()).then(|| Audio { format: Format::aac(AAC_BITRATE), tracks: aacs.len() });
         outputs.lock().unwrap().set_audio_format(audio);
