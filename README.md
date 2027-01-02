@@ -167,9 +167,10 @@ seen at first sight:
 
 - **H.264 + AAC in MP4**, which plays everywhere, with the GPU's hardware encoder (NVENC, Quick Sync
   or AMF on Windows), or a software encoder if the GPU has none.
-- **Recordings survive a crash**: if Tinycorder or the PC stops mid-recording (a crash, a power cut),
-  the file keeps all but the last fraction of a second, and the next time Tinycorder starts it turns
-  that file into a regular MP4.
+- **Recordings survive a crash**: if Tinycorder stops mid-recording, the file keeps all but about the
+  last half second, and the next time Tinycorder starts it turns that file into a regular MP4. If the
+  whole PC stops (a power cut, a system crash), what the system had not yet written to the disk is lost
+  too: on Linux that can be the last half minute or a little more, or all of a recording just started.
 - **Pause and resume** without gaps: paused time never reaches the file, in video or audio.
 - **Replay buffer**: keeps the last 20 s (5–600, in *Settings › Recording*) in memory,
   and *Save Replay* writes them to a new MP4. It can run on its own or together with a recording;
