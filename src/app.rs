@@ -2006,7 +2006,12 @@ impl App {
         if matches!(why, StopReason::Ended) && stop_error.is_none() && matches!(self.selected, Some(SourceId::Window(_))) && self.follow_window(ctx) {
             self.window_gone = None;
         }
-        self.capture_error = stop_error.clone().filter(|_| matches!(why, StopReason::Ended));
+        // Without an error the source went away, or sharing was stopped from the Linux desktop, which
+        // does not say which of the two. Stopped in macOS' own menu, the user knows why.
+        #[cfg(not(target_os = "macos"))]
+        let by_user = false;
+        let gone = (!by_user).then(|| tr!("la fuente ya no está disponible", "the source is no longer available").to_owned());
+        self.capture_error = stop_error.clone().or(gone).filter(|_| matches!(why, StopReason::Ended));
         if recording.is_none() {
             // Only the replay buffer: nothing to write; let the encoder wind down elsewhere.
             if let Some(encoder) = encoder {
@@ -7249,7 +7254,7 @@ mod tests {
         for recording in [Some(Recording), None] {
             let mut app = test_app();
             app.selected = Some(SourceId::Portal);
-            let session = Session::ended("se canceló la elección de pantalla o ventana");
+            let session = Session::ended(Some("se canceló la elección de pantalla o ventana"));
             app.rec = RecState::Active { session, mixer: None, replay: recording.is_none(), recording };
             let start = Instant::now();
             while app.is_session_active() || matches!(app.rec, RecState::Saving(_)) {
@@ -7280,6 +7285,26 @@ mod tests {
             let text = app.diagnostics.take().unwrap().text;
             assert_eq!(text.matches("the screen was rotated\n").count(), 1, "{text}");
             assert!(!text.contains("rec.mp4"), "{text}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recording_whose_source_went_away_says_so_once_saved() {
+        let _language = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = test_context();
+        let mut app = test_app();
+        for (why, expected) in [
+            (StopReason::Ended, "La captura se detuvo: la fuente ya no está disponible. Grabación guardada: rec.mp4"),
+            (StopReason::User, "Grabación guardada: rec.mp4"),
+        ] {
+            app.rec = RecState::Active { session: Session::ended(None), mixer: None, recording: Some(Recording), replay: false };
+            app.stop_session(&ctx, why);
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(PathBuf::from("rec.mp4"))).unwrap();
+            app.rec = RecState::Saving(rx);
+            app.poll(&ctx);
+            assert_eq!(app.status.take().expect("a status").text, expected);
         }
     }
 

@@ -439,12 +439,12 @@ impl Session {
         Ok(Self { shared, thread: Some(thread), stop, asking })
     }
 
-    /// One that has ended with `error`.
+    /// One that has ended, with `error` if it failed.
     #[cfg(test)]
-    pub fn ended(error: &str) -> Self {
+    pub fn ended(error: Option<&str>) -> Self {
         let shared = Arc::new(Shared::new(None));
         shared.finished.store(true, Ordering::Release);
-        *shared.error.lock().unwrap() = Some(error.to_owned());
+        *shared.error.lock().unwrap() = error.map(str::to_owned);
         Self { shared, thread: None, stop: Arc::default(), asking: Arc::default() }
     }
 
