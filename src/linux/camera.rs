@@ -155,7 +155,10 @@ fn best_caps(caps: &gst::Caps, can_decode: bool) -> Option<gst::Caps> {
             modes.push(((width.max(0) as u32, height.max(0) as u32, fps), caps.build()));
         }
     }
-    let best = crate::camera::best_mode(modes.iter().map(|(mode, _)| *mode), crate::camera::OVERLAY_WIDTH)?;
+    // Of a camera with only larger ones too: not asked for a mode, one that sends JPEG gave no picture.
+    let best = [crate::camera::OVERLAY_WIDTH, crate::camera::ONLY_WIDTH, u32::MAX]
+        .into_iter()
+        .find_map(|widest| crate::camera::best_mode(modes.iter().map(|(mode, _)| *mode), widest))?;
     Some(modes.swap_remove(best).1)
 }
 
@@ -353,6 +356,9 @@ mod tests {
         // The same as raw pictures and as JPEG: nothing to decode.
         let both = gst::Caps::from_str("image/jpeg,width=640,height=480,framerate=30/1; video/x-raw,width=640,height=480,framerate=30/1").unwrap();
         assert_eq!(best_caps(&both, true), caps("video/x-raw,width=640,height=480,framerate=30/1"));
+        // Only large ones.
+        let large = gst::Caps::from_str("image/jpeg,width=3840,height=2160,framerate=30/1; image/jpeg,width=1920,height=1080,framerate=30/1").unwrap();
+        assert_eq!(best_caps(&large, true), caps("image/jpeg,width=1920,height=1080,framerate=30/1"));
         // No rate stated; on the GPU; nothing of a known size.
         let some = gst::Caps::from_str("video/x-raw(memory:DMABuf),width=1280,height=720,framerate=30/1; video/x-raw,width=640,height=360").unwrap();
         assert_eq!(best_caps(&some, true), caps("video/x-raw,width=640,height=360"));
