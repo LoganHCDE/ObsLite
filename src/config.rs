@@ -389,9 +389,10 @@ pub struct Config {
     pub system_device: Option<String>,
     pub mic_device: Option<String>,
     pub source_label: Option<String>,
-    /// The `display_id` of `source_label` if it is a display: the main display is number 1, so the
-    /// name is another display's once another one is made the main one.
-    #[cfg(target_os = "macos")]
+    /// The `display_id` of the display chosen last, if `source_label` is one: the main display is
+    /// number 1, so the name is another display's once another one is made the main one. On Windows
+    /// two monitors of the same model only differ in their number, which changes too.
+    #[cfg(not(target_os = "linux"))]
     pub source_display: Option<String>,
     /// Record only this part of the source.
     pub region: Option<Region>,
@@ -462,7 +463,7 @@ impl Default for Config {
             system_device: None,
             mic_device: None,
             source_label: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             source_display: None,
             region: None,
             region_border: true,
@@ -806,7 +807,7 @@ mod tests {
         let config = Config::load_from(&file);
         fs::remove_file(&file).unwrap();
         assert_eq!((config.source_label.as_deref(), config.fps), (Some("Display 2 (1920×1080)"), 30));
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(config.source_display, None);
     }
 

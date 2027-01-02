@@ -894,23 +894,34 @@ impl App {
         // A window found by its application has another title now: follow_window looks
         // for that one if the window closes and opens again.
         self.config.source_label = Some(source.label);
-        // For settings of a version that saved only the name.
-        #[cfg(target_os = "macos")]
-        {
+        // For settings of a version that saved only the name. One found by its name instead of its id
+        // does not replace that one (see `display_with_id`).
+        #[cfg(not(target_os = "linux"))]
+        if self.config.source_display.is_none() {
             self.config.source_display = display_id_of(source.id);
         }
         self.config.region = self.config.region.or(self.config.absent_region.take());
         true
     }
 
-    /// The saved source, if it is one of `sources`. A display with a saved id is only looked for by it:
-    /// another one may have its number while it is not there, and would be recorded with its region.
+    /// The saved source, if it is one of `sources`.
     fn saved_in<'a>(&self, sources: &'a [Source]) -> Option<&'a Source> {
-        #[cfg(target_os = "macos")]
-        if let Some(id) = self.config.source_display.as_deref() {
-            return saved_display(sources, id, display_id_of);
+        #[cfg(not(target_os = "linux"))]
+        if let Some(display) = self.display_with_id(sources) {
+            return display;
         }
         saved_source(sources, self.config.source_label.as_deref()?)
+    }
+
+    /// The display with the saved id, or `None` if it is to be looked for by its name. On macOS one with
+    /// a saved id never is: another one may have its number while it is not there, and would be recorded
+    /// with its region. On Windows a monitor plugged into another port has another id, and only its name
+    /// finds it.
+    #[cfg(not(target_os = "linux"))]
+    fn display_with_id<'a>(&self, sources: &'a [Source]) -> Option<Option<&'a Source>> {
+        let id = self.config.source_display.as_deref()?;
+        let display = saved_display(sources, id, display_id_of);
+        (display.is_some() || cfg!(target_os = "macos")).then_some(display)
     }
 
     /// Selects the saved source, in place of the one that stands in for it, if it is there by now.
@@ -964,9 +975,9 @@ impl App {
     /// not there: the saved name is what finds it once it is back. Asked before listing again.
     fn on_saved_source(&self) -> bool {
         // The name may be another display's by now.
-        #[cfg(target_os = "macos")]
-        if let Some(id) = self.config.source_display.as_deref() {
-            return saved_display(&self.sources, id, display_id_of).is_some_and(|s| self.selected == Some(s.id));
+        #[cfg(not(target_os = "linux"))]
+        if let Some(display) = self.display_with_id(&self.sources) {
+            return display.is_some_and(|s| self.selected == Some(s.id));
         }
         self.config.source_label.is_none() || self.selected_source().map(|s| &s.label) == self.config.source_label.as_ref()
     }
@@ -1006,7 +1017,7 @@ impl App {
         // A region belongs to the source it was drawn on.
         (self.config.region, self.config.absent_region) = (None, None);
         self.config.source_label = self.selected_source().map(|s| s.label.clone());
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         {
             self.config.source_display = display_id_of(id);
         }
@@ -3102,7 +3113,7 @@ impl App {
             && let Some(label) = self.selected_source().map(|s| s.label.clone())
         {
             (self.config.source_label, self.config.absent_region) = (Some(label), None);
-            #[cfg(target_os = "macos")]
+            #[cfg(not(target_os = "linux"))]
             {
                 self.config.source_display = self.selected.and_then(display_id_of);
             }
@@ -4765,13 +4776,13 @@ fn saved_source<'a>(sources: &'a [Source], label: &str) -> Option<&'a Source> {
 }
 
 /// The display with that `display_id`, whatever its number is now.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(not(target_os = "linux"), test))]
 fn saved_display<'a>(sources: &'a [Source], id: &str, display_id: impl Fn(SourceId) -> Option<String>) -> Option<&'a Source> {
     sources.iter().find(|s| display_id(s.id).as_deref() == Some(id))
 }
 
 /// The `display_id` of a source, if it is a display.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn display_id_of(source: SourceId) -> Option<String> {
     match source {
         SourceId::Monitor(display) => crate::platform::capture::display_id(display),
@@ -8106,7 +8117,7 @@ mod tests {
         assert!(saved_display(&sources, "of one that is gone", id).is_none());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_saved_display_is_the_one_with_its_id_or_else_with_its_name() {
         use crate::platform::capture::list_displays;
@@ -8129,13 +8140,16 @@ mod tests {
         // Saved by an older version, without an id: by its name, and with its id from now on.
         assert_eq!(start(&mut app, "Display 2 (800×600)", None), Some(screen.id));
         assert_eq!(app.config.source_display.as_ref(), Some(&id));
-        // Not connected: another one with its name only stands in for it, and its region waits.
+        // Not connected: another one with its name only stands in for it, and its region waits. On
+        // Windows it may be the same one on another port, and the id stays for when that is not so.
         let region = Some(Region { x: 10, y: 10, width: 100, height: 100 });
         (app.config.region, app.config.absent_region) = (None, region);
-        assert_eq!(start(&mut app, "Display 1 (800×600)", Some("gone")), None);
+        let found = start(&mut app, "Display 1 (800×600)", Some("gone"));
+        assert_eq!(found, cfg!(windows).then_some(other));
         app.selected = Some(other);
-        assert!(!app.on_saved_source() && app.config.source_display.as_deref() == Some("gone"));
-        assert_eq!((app.config.region, app.config.absent_region), (None, region));
+        assert_eq!(app.on_saved_source(), cfg!(windows));
+        assert_eq!(app.config.source_display.as_deref(), Some("gone"));
+        assert_eq!((app.config.region, app.config.absent_region), if cfg!(windows) { (region, None) } else { (None, region) });
         assert_eq!(start(&mut app, "Display 1 (800×600)", Some(&id)), Some(screen.id), "it is back");
         assert_eq!((app.config.region, app.config.absent_region), (region, None));
         // A window has none.
