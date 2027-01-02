@@ -94,7 +94,7 @@ fn listed(fd: &OwnedFd) -> Vec<(CameraDevice, Option<gst::Caps>)> {
 
 /// Whether PipeWire's end of a connection is already gone. The provider sometimes waited for an
 /// answer on one forever (the hang-up coming, it seems, before it listened); it hung the tests.
-fn closed(fd: &OwnedFd) -> bool {
+pub(super) fn closed(fd: &OwnedFd) -> bool {
     // A look at what is waiting, without taking it or waiting for it: a closed end reads as 0
     // bytes, an open one has nothing yet.
     let mut byte = [std::mem::MaybeUninit::uninit()];
@@ -245,6 +245,10 @@ fn play(
             if let gst::MessageView::Error(e) = message.view() {
                 result = Err(e.error().to_string());
             }
+            break;
+        }
+        // PipeWire restarted: pipewiresrc says nothing, and sends nothing more.
+        if closed(fd) {
             break;
         }
         let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else { continue };

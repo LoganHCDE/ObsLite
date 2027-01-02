@@ -512,8 +512,9 @@ impl Drop for Session {
 }
 
 /// Portal, then pipeline, until asked to stop or the stream ends. A portal that crashes ends the
-/// stream without closing the session (COSMIC's did, every few seconds to minutes): then a new
-/// session is started, from the remembered choice so without the dialog, and capture goes on.
+/// stream without closing the session (COSMIC's did, every few seconds to minutes), and so does
+/// PipeWire when it restarts: then a new session is started, from the remembered choice so without
+/// the dialog, and capture goes on.
 fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool, asking: &AtomicBool) -> Result<(), String> {
     let mut handler = Handler::new(shared.clone(), opts.record, opts.fps, opts.preview_fps);
     loop {
@@ -683,15 +684,16 @@ fn stream_as(cast: &mut portal::Cast, handler: &mut Handler, stop: &AtomicBool, 
         // Without one there is no preview; the recording goes on.
         handler.scaler = gpu::Scaler::new(move |size, rgba| show_preview(&shared, size, rgba)).ok();
     }
-    let result = take_frames(&pipeline, handler, stop, on_gpu, &mut || cast.was_closed());
+    // When PipeWire restarts, pipewiresrc says nothing and sends nothing more.
+    let result = take_frames(&pipeline, handler, stop, on_gpu, &mut || cast.was_closed() || super::camera::closed(&cast.fd));
     let _ = pipeline.set_state(gst::State::Null);
     handler.scaler = None;
     result
 }
 
 /// Plays a capture pipeline and hands its frames to `handler`, at most the session's rate, until
-/// asked to stop, the stream ends or the desktop has `closed` the session. One taking frames on the
-/// GPU (`on_gpu`) ends if none comes in its first seconds, before recording.
+/// asked to stop, the stream ends or the desktop, or PipeWire, has `closed` the session. One taking
+/// frames on the GPU (`on_gpu`) ends if none comes in its first seconds, before recording.
 fn take_frames(pipeline: &gst::Pipeline, handler: &mut Handler, stop: &AtomicBool, on_gpu: bool, closed: &mut dyn FnMut() -> bool) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
     // One without a picture would take the place of the picture waiting in the sink, maybe the last

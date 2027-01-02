@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use ashpd::PortalError;
 use ashpd::desktop::screencast::{
@@ -22,7 +24,7 @@ use crate::i18n::tr;
 pub struct Cast {
     pub fd: OwnedFd,
     pub node: u32,
-    session: Session<Screencast>,
+    session: Arc<Session<Screencast>>,
     closed: Closed,
 }
 
@@ -51,8 +53,12 @@ impl Cast {
 
 impl Drop for Cast {
     fn drop(&mut self) {
-        // Ends the screencast (and the desktop's "sharing" indicator) right away.
-        let _ = pollster::block_on(self.session.close());
+        // Ends the screencast (and the desktop's "sharing" indicator) right away. Not waited for
+        // longer: a portal that hangs, as it can after PipeWire restarts, would freeze the window.
+        let session = self.session.clone();
+        super::within(Duration::from_secs(2), move || {
+            let _ = pollster::block_on(session.close());
+        });
     }
 }
 
@@ -131,7 +137,7 @@ pub fn start(cursor: bool) -> Result<Cast, String> {
         e => e.to_string(),
     })?;
     let node = node.ok_or_else(|| tr!("el portal no devolvió ninguna imagen", "the portal returned no stream").to_owned())?;
-    Ok(Cast { fd, node, session, closed: Closed { signal: closed, came: false } })
+    Ok(Cast { fd, node, session: Arc::new(session), closed: Closed { signal: closed, came: false } })
 }
 
 /// Keeps the token of the choice just made, for the next session. Of another choice (`another`) the
