@@ -57,6 +57,29 @@ pub fn list_devices(kind: InputKind) -> Vec<Device> {
         .collect()
 }
 
+/// The devices `look` finds, for the window; `None` if the sound server takes long to answer: the calls
+/// have no time limit. An answer that comes later is for the next call, should it take long again.
+pub fn in_time(look: impl FnOnce() -> Lists + Send + 'static) -> Option<Lists> {
+    static LATE: Mutex<Option<mpsc::Receiver<Lists>>> = Mutex::new(None);
+    answer(&mut LATE.lock().unwrap(), look)
+}
+
+/// Desktop audio's devices and the microphones.
+type Lists = (Vec<Device>, Vec<Device>);
+
+/// `late` is the look that has not answered yet.
+fn answer<T: Send + 'static>(late: &mut Option<mpsc::Receiver<T>>, look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let earlier = late.as_ref().map(mpsc::Receiver::try_recv);
+    if let Some(Err(mpsc::TryRecvError::Empty)) = earlier {
+        return None;
+    }
+    let (tell, answered) = mpsc::channel();
+    thread::spawn(move || tell.send(look()));
+    let found = answered.recv_timeout(super::PORTAL_WAIT).ok();
+    *late = found.is_none().then_some(answered);
+    found.or(earlier.and_then(Result::ok))
+}
+
 /// Whether the sound server is PipeWire: its outputs have a `node.name`.
 fn on_pipewire() -> bool {
     devices("Audio/Sink").iter().any(|output| output.properties().is_some_and(|p| p.has_field("node.name")))
@@ -238,6 +261,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_waits_once_for_a_sound_server_that_does_not_answer() {
+        let (mut late, asked) = (None, std::time::Instant::now());
+        let (tell, told) = mpsc::channel();
+        assert_eq!(answer(&mut late, move || told.recv().unwrap()), None);
+        for _ in 0..5 {
+            assert_eq!(answer(&mut late, || 0), None);
+        }
+        // Each of them waiting would take 12 s.
+        assert!(asked.elapsed() < Duration::from_secs(8), "{:?}", asked.elapsed());
+        // The late answer, as the next look takes long too; one that does not is newer.
+        tell.send(1).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        let (tell, told) = mpsc::channel();
+        assert_eq!(answer(&mut late, move || told.recv().unwrap()), Some(1));
+        tell.send(2).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(answer(&mut late, || 3), Some(3));
+        // One that ends without an answer.
+        let (mut late, ended) = (None, || -> i32 { std::panic::resume_unwind(Box::new(())) });
+        assert_eq!(answer(&mut late, ended), None);
+        assert_eq!(answer(&mut late, || 4), Some(4));
+    }
+
+    #[test]
     fn desktop_audio_goes_back_to_an_output_each_time_it_is_plugged_in() {
         let mut tried = None;
         let mut elsewhere = |default: &str, from: &str| elsewhere(default.to_owned(), from, &mut tried);
@@ -404,7 +451,7 @@ mod tests {
             let (_, ended) = mpsc::channel();
             tell_default(&told, &ended);
             on_pipewire();
-            (defaults.try_iter().count(), list_devices(InputKind::System).is_empty())
+            (defaults.try_iter().count(), in_time(|| (list_devices(InputKind::System), Vec::new())).is_none_or(|(found, _)| found.is_empty()))
         };
         // The first one also loads what stays loaded.
         look();

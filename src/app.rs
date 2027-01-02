@@ -538,6 +538,9 @@ impl App {
             Err(e) => (None, Some(e)),
         };
 
+        // Until they are listed, the chosen ones, as if connected.
+        let chosen = |id: &Option<String>| id.iter().map(|id| Device { id: id.clone(), name: id.clone() }).collect();
+        let (system_devices, mic_devices) = (chosen(&config.system_device), chosen(&config.mic_device));
         let mut app = Self {
             system: None,
             mic: None,
@@ -559,8 +562,8 @@ impl App {
             sources: Vec::new(),
             hidden_source: None,
             selected: None,
-            system_devices: Vec::new(),
-            mic_devices: Vec::new(),
+            system_devices,
+            mic_devices,
             preview: None,
             rec: RecState::Idle,
             meters: [0.0; 3],
@@ -877,8 +880,13 @@ impl App {
     }
 
     fn refresh_devices(&mut self) {
-        self.system_devices = audio::list_devices(InputKind::System);
-        self.mic_devices = audio::list_devices(InputKind::Microphone);
+        let list = || (audio::list_devices(InputKind::System), audio::list_devices(InputKind::Microphone));
+        #[cfg(not(target_os = "linux"))]
+        let lists = list();
+        // With no answer they stay as they were: a chosen device is not taken for unplugged.
+        #[cfg(target_os = "linux")]
+        let Some(lists) = crate::platform::audio::in_time(list) else { return };
+        (self.system_devices, self.mic_devices) = lists;
     }
 
     /// The chosen desktop audio device, if it is connected. One that is not (unplugged, a dock not
