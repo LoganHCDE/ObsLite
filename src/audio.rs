@@ -84,6 +84,9 @@ pub struct InputShared {
     switched: Mutex<Switch>,
     /// Desktop audio still includes this application.
     elsewhere: AtomicBool,
+    /// The chosen microphone, if the default one stands in for it.
+    #[cfg(windows)]
+    missing: Mutex<Option<String>>,
     /// Only used by the capture thread; kept while noise suppression is on.
     denoiser: Mutex<Option<Denoiser>>,
     /// Woken when the input starts to make sound, so a silent, idle UI can repaint rarely.
@@ -137,6 +140,8 @@ impl InputShared {
             #[cfg(not(target_os = "linux"))]
             switched: Mutex::default(),
             elsewhere: AtomicBool::new(false),
+            #[cfg(windows)]
+            missing: Mutex::default(),
             denoiser: Mutex::new(None),
             repaint,
         }
@@ -148,6 +153,17 @@ impl InputShared {
 
     pub fn set_denoise(&self, on: bool) {
         self.denoise.store(on, Ordering::Relaxed);
+    }
+
+    /// Goes on with the microphone `chosen` instead of the default one once it is there.
+    #[cfg(windows)]
+    pub fn set_missing(&self, chosen: Option<String>) {
+        *self.missing.lock().unwrap() = chosen;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn missing(&self) -> Option<String> {
+        self.missing.lock().unwrap().clone()
     }
 
     pub fn set_shown(&self, shown: bool) {
@@ -910,6 +926,30 @@ mod tests {
         there.store(true, Ordering::Relaxed);
         (0..3).for_each(|_| wait_for(|| input.shared.error().is_none()));
         assert_eq!(input.shared.error(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_chosen_microphone_is_used_once_it_is_there() {
+        let input = Input::start(InputKind::Microphone, None, 1.0, None);
+        let opened = || input.shared.failure.lock().unwrap().opened;
+        (0..5).for_each(|_| wait_for(|| opened().is_some()));
+        let (first, others) = (opened(), list_devices(InputKind::Microphone));
+        let (Some(_), true) = (first, others.len() > 1) else { return eprintln!("skipped, fewer than two microphones") };
+        input.shared.set_missing(Some("not there".into()));
+        thread::sleep(Duration::from_millis(2500));
+        assert_eq!((opened(), input.shared.error()), (first, None), "the default one goes on");
+        let mut last = first;
+        for device in others {
+            input.shared.set_missing(Some(device.id));
+            (0..3).for_each(|_| wait_for(|| opened() != last));
+            last = opened();
+        }
+        assert_ne!(last, first, "never changed");
+        assert_eq!(input.shared.error(), None);
+        // Opened once, not every second.
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(opened(), last);
     }
 
     #[test]

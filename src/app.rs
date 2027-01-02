@@ -1174,6 +1174,9 @@ impl App {
             && let Some(mic) = &self.mic
         {
             mic.shared.set_denoise(self.config.mic_denoise);
+            // The input stays as long as the session, which may be a replay buffer on all day.
+            #[cfg(windows)]
+            mic.shared.set_missing(self.config.mic_device.clone().filter(|_| mic.device.is_none()));
         }
     }
 
@@ -10425,6 +10428,13 @@ mod tests {
         app.refresh_devices();
         assert_eq!(app.config.mic_device.as_deref(), Some("usb-mic"), "the choice was forgotten");
         assert_eq!(app.channel(InputKind::Microphone).1, None, "the default microphone is used meanwhile");
+        #[cfg(windows)]
+        {
+            app.config.mic = true;
+            app.restart_input(InputKind::Microphone);
+            let mic = app.mic.take().unwrap();
+            assert_eq!((mic.device.as_deref(), mic.shared.missing().as_deref()), (None, Some("usb-mic")), "it is not waited for");
+        }
         // Plugged in again.
         app.mic_devices.push(Device { id: "usb-mic".into(), name: "USB".into() });
         assert_eq!(app.channel(InputKind::Microphone).1.as_deref(), Some("usb-mic"));

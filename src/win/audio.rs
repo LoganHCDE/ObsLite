@@ -67,7 +67,8 @@ pub(super) fn playing_processes() -> thread::JoinHandle<Vec<u32>> {
 
 /// Captures until asked to stop. An input on the default device follows it: when Windows
 /// switches to another (headphones plugged in) or the one in use goes away, the new default is
-/// opened. A chosen device that goes away, or a stream that never opened, ends with an error.
+/// opened. A chosen device that goes away, or a stream that never opened, ends with an error. The
+/// default microphone that stands in for a missing one gives way to it, and is back if it goes away.
 pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -> Result<(), Box<dyn Error>> {
     wasapi::initialize_mta().ok()?;
     let follows_default = device_id.is_none() && matches!(kind, InputKind::System | InputKind::Microphone);
@@ -245,6 +246,23 @@ fn stream(kind: InputKind, device_id: Option<&str>, shared: &InputShared, follow
         }
         if device_in_use.is_some() && follows_default && checked.elapsed() >= Duration::from_secs(1) {
             checked = Instant::now();
+            if let Some(chosen) = shared.missing() {
+                if device_in_use.as_ref() == Some(&chosen) {
+                    continue;
+                }
+                // Opened before the one in use is closed, which goes on if that fails.
+                if failed.is_none_or(|at| at.elapsed() >= RETRY) {
+                    match open(kind, Some(&chosen)) {
+                        Ok(new) => {
+                            (client, capture, event, device_in_use) = new;
+                            raw.clear();
+                            shared.opened();
+                            continue;
+                        }
+                        Err(_) => failed = Some(Instant::now()),
+                    }
+                }
+            }
             let default = enumerator.get_default_device(direction(kind)).and_then(|d| d.get_id());
             if default.ok() != device_in_use {
                 break;
