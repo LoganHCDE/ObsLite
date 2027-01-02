@@ -1169,7 +1169,14 @@ impl App {
             InputKind::Application(_) | InputKind::Awaited => &mut self.app_audio,
         };
         *slot = None; // release the device before reopening it
-        *slot = enabled.then(|| Input::start(kind, device, gain, Some(self.ctx.clone())));
+        *slot = enabled.then(|| {
+            // A chosen one that is not there: the default one, until it is plugged in.
+            #[cfg(target_os = "linux")]
+            if let Some(chosen) = self.config.mic_device.clone().filter(|_| kind == InputKind::Microphone && device.is_none()) {
+                return Input::start_without(chosen, gain, Some(self.ctx.clone()));
+            }
+            Input::start(kind, device, gain, Some(self.ctx.clone()))
+        });
         if kind == InputKind::Microphone
             && let Some(mic) = &self.mic
         {

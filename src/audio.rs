@@ -294,6 +294,14 @@ impl Input {
         })
     }
 
+    /// Starts on the default microphone, as the `chosen` one is not there.
+    #[cfg(target_os = "linux")]
+    pub fn start_without(chosen: String, gain: f32, repaint: Option<eframe::egui::Context>) -> Self {
+        Self::start_with(InputKind::Microphone, None, gain, repaint, move |shared| {
+            crate::platform::audio::capture_first(InputKind::Microphone, None, Some(&chosen), shared).map_err(|e| e.to_string())
+        })
+    }
+
     /// Runs the capture on its own thread; tests supply an input without opening a device. One that
     /// fails while it is recorded is started again every `RETRY`: a microphone plugged back in is
     /// heard again in the same recording. Otherwise the next recording starts it again. One that

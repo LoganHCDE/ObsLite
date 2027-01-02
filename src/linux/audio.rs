@@ -14,8 +14,8 @@ use gstreamer_app as gst_app;
 use crate::audio::{CHANNELS, Device, InputKind, InputShared, SAMPLE_RATE};
 use crate::i18n::tr;
 
-/// How often the default output is looked for, as long as desktop audio is captured, also with nothing
-/// recorded. Each time connects to the sound server anew, for a few milliseconds.
+/// How often the default output, or the microphone chosen in Settings, is looked for, as long as it is
+/// captured, also with nothing recorded. Each time connects to the sound server anew, for a few milliseconds.
 const LOOK: Duration = Duration::from_secs(3);
 
 /// Desktop audio comes from the monitor of an output; anything else is an input.
@@ -62,14 +62,19 @@ fn on_pipewire() -> bool {
     devices("Audio/Sink").iter().any(|output| output.properties().is_some_and(|p| p.has_field("node.name")))
 }
 
-/// Tells the monitor of the default output, again and again until `capture` ends. The provider is
-/// started for each look: one that is left running does not notice another default.
-fn tell_default(told: &mpsc::Sender<String>, ended: &mpsc::Receiver<()>) {
+/// Tells the monitor of the default output, or the `chosen` microphone ("" while it is not plugged in),
+/// again and again until `capture` ends. The provider is started for each look: one that is left running
+/// does not notice another default.
+fn tell_wanted(chosen: Option<&str>, told: &mpsc::Sender<String>, ended: &mpsc::Receiver<()>) {
     let is_default = |output: &gst::Device| output.properties().and_then(|p| p.get::<bool>("is-default").ok()) == Some(true);
     let mut capturing = true;
     while capturing {
-        if let Some(output) = devices("Audio/Sink").iter().filter(|d| is_default(d)).find_map(source_name) {
-            let _ = told.send(format!("{output}.monitor"));
+        let wanted = match chosen {
+            Some(chosen) => Some(devices("Audio/Source").iter().filter_map(source_name).find(|name| name == chosen).unwrap_or_default()),
+            None => devices("Audio/Sink").iter().filter(|d| is_default(d)).find_map(source_name).map(|output| format!("{output}.monitor")),
+        };
+        if let Some(wanted) = wanted {
+            let _ = told.send(wanted);
         }
         capturing = ended.recv_timeout(LOOK) == Err(mpsc::RecvTimeoutError::Timeout);
     }
@@ -77,37 +82,50 @@ fn tell_default(told: &mpsc::Sender<String>, ended: &mpsc::Receiver<()>) {
 
 /// Captures from `device_id`, or the default output's monitor / default input when `None`. PipeWire
 /// goes on with another default by itself, and so does PulseAudio with an input. Desktop audio it
-/// leaves on the old output, or moves to the microphone: there, its monitor is opened again.
+/// leaves on the old output, or moves to the microphone: there, its monitor is opened again. A chosen
+/// microphone that is unplugged and back is opened again there too, as PulseAudio stays on the one it
+/// went on with.
 /// With no microphone left, the sound server hands over desktop audio in its place: that is not
 /// recorded as the microphone, and is an error until the server goes back to one by itself.
 pub fn capture(kind: InputKind, device_id: Option<&str>, shared: &InputShared) -> Result<(), Box<dyn Error>> {
+    capture_first(kind, device_id, device_id, shared)
+}
+
+/// `capture`, from `first` until the device is there; with PulseAudio only, as PipeWire's is not looked for.
+pub fn capture_first(kind: InputKind, first: Option<&str>, device_id: Option<&str>, shared: &InputShared) -> Result<(), Box<dyn Error>> {
     gst::init()?;
     let (told, defaults) = mpsc::channel();
     // Dropped as this ends, which ends the thread.
     let (_ends, ended) = mpsc::channel();
-    let watched = kind == InputKind::System && !on_pipewire();
-    if watched && device_id.is_none() {
+    let chosen = device_id.filter(|_| kind == InputKind::Microphone).map(str::to_owned);
+    let watched = (kind == InputKind::System || chosen.is_some()) && !on_pipewire();
+    if watched && (device_id.is_none() || chosen.is_some()) {
         // On a thread of its own: sound would wait for the answer.
-        thread::spawn(move || tell_default(&told, &ended));
+        thread::spawn(move || tell_wanted(chosen.as_deref(), &told, &ended));
     }
-    let mut tried = None;
+    let (mut device, mut tried) = (first, None);
     while !shared.stopped() {
-        stream(kind, device_id, shared, watched.then_some(&defaults), &mut tried)?;
+        device = match stream(kind, device, shared, watched.then_some(&defaults), &mut tried) {
+            // Going back to the chosen microphone failed: on with the default one, as before.
+            Err(_) if device.is_some() && tried.is_some() => None,
+            ended => ended.map(|()| device_id)?,
+        };
     }
     Ok(())
 }
 
-/// Whether desktop audio has to be opened again: it comes from another monitor than the default one.
-/// Only once for the same two, kept in `tried`, as one that cannot be opened is not tried over and over.
-fn elsewhere(default: String, from: &str, tried: &mut Option<(String, String)>) -> bool {
-    let now = (default != from).then(|| (default, from.to_owned()));
+/// Whether the sound has to be opened again: it comes from another device than the `wanted` one.
+/// Only once for the same two, kept in `tried`, as one that cannot be opened is not tried over and over;
+/// once more after it was unplugged ("").
+fn elsewhere(wanted: String, from: &str, tried: &mut Option<(String, String)>) -> bool {
+    let now = (!wanted.is_empty() && wanted != from).then(|| (wanted, from.to_owned()));
     let again = now.is_some() && *tried != now;
     *tried = now;
     again
 }
 
-/// Captures until asked to stop, or until desktop audio has to be opened again for another output.
-/// `defaults`, with PulseAudio only, tells the monitor of the default one; for `tried`, see `elsewhere`.
+/// Captures until asked to stop, or until it has to be opened again for another device. `defaults`,
+/// with PulseAudio only, tells which (see `tell_wanted`); for `tried`, see `elsewhere`.
 fn stream(
     kind: InputKind, device_id: Option<&str>, shared: &InputShared, defaults: Option<&mpsc::Receiver<String>>, tried: &mut Option<(String, String)>,
 ) -> Result<(), Box<dyn Error>> {
@@ -117,6 +135,7 @@ fn stream(
         (InputKind::System, None) => Some("@DEFAULT_MONITOR@".to_owned()),
         (InputKind::Microphone, None) => None,
     };
+    let desktop = kind == InputKind::System;
     let pipeline = gst::parse::launch(&format!(
         "pulsesrc name=src client-name=tinycorder ! audioconvert ! audioresample \
          ! audio/x-raw,format=F32LE,layout=interleaved,rate={SAMPLE_RATE},channels={CHANNELS} \
@@ -128,7 +147,7 @@ fn stream(
     if let Some(device) = device {
         src.set_property("device", device);
     }
-    // Where watched desktop audio comes from now. Kept as it changes: asked for at each block, it disturbed the sound.
+    // Where watched sound comes from now. Kept as it changes: asked for at each block, it disturbed the sound.
     let from: Arc<Mutex<String>> = Arc::default();
     // When the output goes away, PulseAudio goes on with the default input: the microphone, or the
     // monitor of another output.
@@ -185,13 +204,9 @@ fn stream(
                         shared.failed(tr!("el dispositivo se desconectó o se desactivó", "the device was unplugged or turned off").to_owned());
                     }
                 }
-                if !works {
-                    shared.silent();
-                    continue;
-                }
                 if let Some(defaults) = defaults {
                     let from = from.lock().unwrap();
-                    if !wanted(&from) {
+                    if desktop && !wanted(&from) {
                         // Not opened again and again where there is no output.
                         if device_id.is_some() || !on_output {
                             result = Err(tr!("la entrada de audio dejó de enviar sonido", "the audio input stopped sending sound").into());
@@ -206,10 +221,14 @@ fn stream(
                         break;
                     }
                 }
+                if !works {
+                    shared.silent();
+                    continue;
+                }
                 let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) else { continue };
                 let mut samples = map.as_slice().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                 // Desktop audio one block late (about 10 ms): that it comes from elsewhere is told after the first one.
-                if defaults.is_some() {
+                if desktop && defaults.is_some() {
                     std::mem::swap(&mut held, &mut samples);
                 }
                 shared.deliver(samples);
@@ -248,6 +267,10 @@ mod tests {
         assert!(elsewhere("headset", "speakers"), "the second time too");
         // It cannot be opened: not over and over, until another becomes the default.
         assert!(!elsewhere("headset", "speakers"));
+        assert!(elsewhere("dock", "speakers"));
+        // Nor a microphone, until it was unplugged.
+        assert!(!elsewhere("dock", "speakers"));
+        assert!(!elsewhere("", "speakers"));
         assert!(elsewhere("dock", "speakers"));
     }
 
@@ -393,6 +416,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a sound server, with pactl; it makes microphones and changes the default devices"]
+    fn a_chosen_microphone_that_is_back_is_used_again() {
+        use crate::audio::Input;
+        gst::init().unwrap();
+        let pactl = |arguments: &[&str]| {
+            let answer = std::process::Command::new("pactl").args(arguments).output().unwrap();
+            assert!(answer.status.success(), "{arguments:?}");
+            String::from_utf8(answer.stdout).unwrap().trim().to_owned()
+        };
+        let plug_in = |name: &str, voice: &str| {
+            pactl(&["load-module", "module-remap-source", &format!("source_name={name}"), &format!("master={voice}.monitor")])
+        };
+        let voices = ["near", "far"].map(|name| pactl(&["load-module", "module-null-sink", &format!("sink_name={name}")]));
+        let sounds = [("near", 0.9), ("far", 0.2)].map(|(to, volume)| {
+            let sound = format!("audiotestsrc is-live=true volume={volume} ! audio/x-raw,rate=48000,channels=2 ! pulsesink device={to}");
+            let pipeline = gst::parse::launch(&sound).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            pipeline
+        });
+        let laptop = plug_in("laptop", "far");
+        pactl(&["set-default-source", "laptop"]);
+        // Chosen in Settings: not there yet, and there. And on Default.
+        let late = Input::start_without("headset".into(), 1.0, None);
+        thread::sleep(Duration::from_secs(1));
+        let mut headset = plug_in("headset", "near");
+        thread::sleep(Duration::from_secs(1));
+        let [chosen, default] = [Some("headset".to_owned()), None].map(|device| Input::start(InputKind::Microphone, device, 1.0, None));
+        let inputs = [chosen, default, late];
+        let heard = || {
+            thread::sleep(LOOK + Duration::from_millis(1500));
+            let mut loudest = [0f32; 3];
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(10));
+                loudest = [0, 1, 2].map(|i| loudest[i].max(inputs[i].shared.stereo_peaks().0));
+            }
+            loudest.map(|peak| match peak {
+                peak if peak > 0.5 => "headset",
+                peak if peak > 0.05 => "laptop",
+                _ => "nothing",
+            })
+        };
+        let mut all = vec![heard()];
+        // The second time too.
+        for _ in 0..2 {
+            pactl(&["unload-module", &headset]);
+            all.push(heard());
+            headset = plug_in("headset", "near");
+            all.push(heard());
+        }
+        // Gone again before it could be opened: the laptop's is heard on, and the headset once it is back.
+        pactl(&["unload-module", &headset]);
+        all.push(heard());
+        pactl(&["suspend-source", "laptop", "1"]);
+        headset = plug_in("headset", "near");
+        thread::sleep(LOOK + Duration::from_millis(200));
+        pactl(&["unload-module", &headset]);
+        pactl(&["suspend-source", "laptop", "0"]);
+        all.push(heard());
+        headset = plug_in("headset", "near");
+        all.push(heard());
+        drop(inputs);
+        for sound in sounds {
+            sound.set_state(gst::State::Null).unwrap();
+        }
+        for module in [&headset, &laptop, &voices[0], &voices[1]] {
+            pactl(&["unload-module", module]);
+        }
+        // PipeWire does not go to one that was not there at the start.
+        let late = if on_pipewire() { "laptop" } else { "headset" };
+        let (there, gone) = (["headset", "laptop", late], ["laptop"; 3]);
+        assert_eq!(all, [there, gone, there, gone, there, gone, gone, there]);
+    }
+
+    #[test]
     #[ignore = "needs a sound server; run it alone, as it counts what the process has mapped"]
     fn looking_for_devices_leaves_no_memory_mapped() {
         gst::init().unwrap();
@@ -402,7 +499,7 @@ mod tests {
             let (told, defaults) = mpsc::channel();
             // Its sender is gone: one look, and it ends.
             let (_, ended) = mpsc::channel();
-            tell_default(&told, &ended);
+            tell_wanted(None, &told, &ended);
             on_pipewire();
             (defaults.try_iter().count(), list_devices(InputKind::System).is_empty())
         };
